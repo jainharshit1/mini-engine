@@ -2,6 +2,7 @@ import json, torch
 from pathlib import Path
 from safetensors.torch import load_file
 import math
+import torch.nn.functional as F
 
 ROOT = Path(__file__).resolve().parents[1]          # the project folder (D:\mini-engine)
 MODEL_DIR = ROOT / "Qwen3-0.6B"                     # the weights inside it
@@ -75,3 +76,20 @@ def attention(x, weights, layer, cfg, cos, sin):
     out = probs @ v                                                              # [B, KV, G*T, D]
     out = out.view(B, KV, G, T, D).permute(0, 3, 1, 2, 4).reshape(B, T, H * D)   # [B, T, H*D]
     return out @ weights[p + "o_proj.weight"].T                                  # [B, T, hidden]
+
+def mlp(x, weights, layer):
+    """SwiGLU MLP. x: [B, T, hidden] (already normalized) -> [B, T, hidden]."""
+    p = f"model.layers.{layer}.mlp."
+    gate = x @ weights[p + "gate_proj.weight"].T        # [B, T, intermediate]
+    up = x @ weights[p + "up_proj.weight"].T            # [B, T, intermediate]
+    return (F.silu(gate) * up) @ weights[p + "down_proj.weight"].T   # [B, T, hidden]
+
+def decoder_layer(x, weights, layer, cfg, cos, sin):
+    """One transformer layer. x: [B, T, hidden] (residual stream) -> [B, T, hidden]."""
+    p = f"model.layers.{layer}."
+    eps = cfg["rms_norm_eps"]
+    h = rms_norm(x, weights[p + "input_layernorm.weight"], eps) #input layer normalisation
+    x = x + attention(h, weights, layer, cfg, cos, sin) # the core attention
+    h = rms_norm(x, weights[p + "post_attention_layernorm.weight"], eps) #post attention layernorm, the input to the MLP is normalised
+    x = x + mlp(h, weights, layer) # the mlp output is added to the orignal input vector
+    return x

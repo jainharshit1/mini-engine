@@ -1,6 +1,7 @@
 import torch, pytest
 from engine.qwen3 import (load_config, load_weights, rms_norm, ROOT,
-                          embed, rope_cos_sin, apply_rope, attention)
+                          embed, rope_cos_sin, apply_rope, attention,
+                          mlp, decoder_layer)
 CFG = load_config()
 W = load_weights()
 REFS = torch.load(ROOT / "reference" / "reference_fp32.pt")
@@ -93,3 +94,21 @@ def test_attention_is_causal():
     out2 = attention(x2, W, 0, CFG, cos, sin)
     assert torch.allclose(out1[:, :7], out2[:, :7], atol=1e-5)  # tokens 0–6 unchanged
     assert not torch.allclose(out1[:, 7:], out2[:, 7:], atol=1e-3)
+
+@pytest.mark.parametrize("ref", REFS, ids=lambda r: r["name"])
+def test_mlp_matches_hf(ref):
+    x = ref["acts"]["layer0.mlp.in"]
+    want = ref["acts"]["layer0.mlp.out"]
+    got = mlp(x, W, 0)
+    assert got.shape == want.shape
+    torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-4)
+
+@pytest.mark.parametrize("ref", REFS, ids=lambda r: r["name"])
+def test_every_layer_matches_hf(ref):
+    acts = ref["acts"]
+    T = acts["layer0.in"].shape[1]
+    cos, sin = rope_cos_sin(torch.arange(T), CFG["head_dim"], CFG["rope_theta"])
+    for i in range(CFG["num_hidden_layers"]):
+        got = decoder_layer(acts[f"layer{i}.in"], W, i, CFG, cos, sin)
+        torch.testing.assert_close(got, acts[f"layer{i}.out"], rtol=1e-4, atol=1e-4,
+                                   msg=lambda m: f"layer {i}: {m}")
