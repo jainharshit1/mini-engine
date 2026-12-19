@@ -1,0 +1,95 @@
+import torch, pytest
+from engine.qwen3 import (load_config, load_weights, rms_norm, ROOT,
+                          embed, rope_cos_sin, apply_rope, attention)
+CFG = load_config()
+W = load_weights()
+REFS = torch.load(ROOT / "reference" / "reference_fp32.pt")
+
+def test_weight_shapes():
+    d, h, kv = CFG["hidden_size"], CFG["num_attention_heads"], CFG["num_key_value_heads"]
+    hd, ff, p = CFG["head_dim"], CFG["intermediate_size"], "model.layers.0."
+    assert W["model.embed_tokens.weight"].shape == (CFG["vocab_size"], d)
+    assert W[p + "self_attn.q_proj.weight"].shape == (h * hd, d)
+    assert W[p + "self_attn.k_proj.weight"].shape == (kv * hd, d)
+    assert W[p + "self_attn.v_proj.weight"].shape == (kv * hd, d)
+    assert W[p + "self_attn.o_proj.weight"].shape == (d, h * hd)
+    assert W[p + "self_attn.q_norm.weight"].shape == (hd,)
+    assert W[p + "self_attn.k_norm.weight"].shape == (hd,)
+    assert W[p + "mlp.gate_proj.weight"].shape == (ff, d)
+    assert W[p + "mlp.up_proj.weight"].shape == (ff, d)
+    assert W[p + "mlp.down_proj.weight"].shape == (d, ff)
+    if CFG["tie_word_embeddings"]:
+        assert "lm_head.weight" not in W or torch.equal(W["lm_head.weight"], W["model.embed_tokens.weight"])
+
+def test_rms_norm_small_example():
+    got = rms_norm(torch.tensor([[3.0, 4.0]]), torch.tensor([1.0, 2.0]), 0.0)
+    want = torch.tensor([[0.8485, 2.2627]])
+    assert (got - want).abs().max().item() < 1e-3
+
+@pytest.mark.parametrize("ref", REFS, ids=lambda r: r["name"])
+def test_rms_norm_matches_hf(ref):
+    x = ref["acts"]["layer0.input_layernorm.in"]
+    want = ref["acts"]["layer0.input_layernorm.out"]
+    got = rms_norm(x, W["model.layers.0.input_layernorm.weight"], CFG["rms_norm_eps"])
+    assert got.shape == want.shape
+    assert (got - want).abs().max().item() < 1e-5
+
+@pytest.mark.parametrize("ref", REFS, ids=lambda r: r["name"])
+def test_embedding_matches_hf(ref):
+    got = embed(ref["input_ids"], W)
+    assert torch.equal(got, ref["acts"]["embed.out"])
+
+@pytest.mark.parametrize("ref", REFS, ids=lambda r: r["name"])
+def test_rope_cos_sin_matches_hf(ref):
+    T = ref["input_ids"].shape[1]
+    print(ref["acts"].keys())
+    cos, sin = rope_cos_sin(torch.arange(T), CFG["head_dim"], CFG["rope_theta"])
+    assert (cos - ref["acts"]["rope_cos"][0]).abs().max().item() < 1e-5
+    assert (sin - ref["acts"]["rope_sin"][0]).abs().max().item() < 1e-5
+
+def test_apply_rope_matches_hf():
+    from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb
+    torch.manual_seed(0)
+    T, hd = 50, CFG["head_dim"]
+    q = torch.randn(1, T, CFG["num_attention_heads"], hd)      # our layout: [B, T, heads, hd]
+    k = torch.randn(1, T, CFG["num_key_value_heads"], hd)
+    cos, sin = rope_cos_sin(torch.arange(T), hd, CFG["rope_theta"])
+    q_ours, k_ours = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+    q_hf, k_hf = apply_rotary_pos_emb(q.transpose(1, 2), k.transpose(1, 2), cos[None], sin[None])
+    assert (q_ours - q_hf.transpose(1, 2)).abs().max().item() < 1e-5
+    assert (k_ours - k_hf.transpose(1, 2)).abs().max().item() < 1e-5
+
+def test_rope_properties():
+    torch.manual_seed(0)
+    hd = CFG["head_dim"]
+    q, k = torch.randn(1, 1, 1, hd), torch.randn(1, 1, 1, hd)
+    cos, sin = rope_cos_sin(torch.arange(200), hd, CFG["rope_theta"])
+    def rot(x, p):
+        return apply_rope(x, cos[p:p + 1], sin[p:p + 1])
+    def score(m, n):
+        return (rot(q, m) * rot(k, n)).sum()
+    assert torch.allclose(rot(q, 7).norm(), q.norm(), atol=1e-5)        # length unchanged
+    assert torch.allclose(score(5, 3), score(105, 103), atol=1e-4)      # depends only on distance
+    assert not torch.allclose(score(5, 3), score(5, 150), atol=1e-2)    # different distance, different score
+
+@pytest.mark.parametrize("ref", REFS, ids=lambda r: r["name"])
+def test_attention_matches_hf(ref):
+    x = ref["acts"]["layer0.self_attn.in"]
+    want = ref["acts"]["layer0.self_attn.out"]
+    T = x.shape[1]
+    cos, sin = rope_cos_sin(torch.arange(T), CFG["head_dim"], CFG["rope_theta"])
+    got = attention(x, W, 0, CFG, cos, sin)
+    assert got.shape == want.shape
+    assert (got - want).abs().max().item() < 1e-4
+
+def test_attention_is_causal():
+    torch.manual_seed(0)
+    T = 10
+    x = torch.randn(1, T, CFG["hidden_size"])
+    cos, sin = rope_cos_sin(torch.arange(T), CFG["head_dim"], CFG["rope_theta"])
+    out1 = attention(x, W, 0, CFG, cos, sin)
+    x2 = x.clone()
+    x2[:, 7:] = torch.randn(1, T - 7, CFG["hidden_size"])      # change only tokens 7, 8, 9
+    out2 = attention(x2, W, 0, CFG, cos, sin)
+    assert torch.allclose(out1[:, :7], out2[:, :7], atol=1e-5)  # tokens 0–6 unchanged
+    assert not torch.allclose(out1[:, 7:], out2[:, 7:], atol=1e-3)

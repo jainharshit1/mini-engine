@@ -6,3 +6,5 @@ __pycache__/
 models/
 hf_cache/
 .ipynb_checkpoints/
+Qwen3-0.6B/
+reference/
