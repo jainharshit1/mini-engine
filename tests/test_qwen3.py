@@ -1,7 +1,7 @@
 import torch, pytest
 from engine.qwen3 import (load_config, load_weights, rms_norm, ROOT,
                           embed, rope_cos_sin, apply_rope, attention,
-                          mlp, decoder_layer)
+                          mlp, decoder_layer, forward, greedy_generate)
 CFG = load_config()
 W = load_weights()
 REFS = torch.load(ROOT / "reference" / "reference_fp32.pt")
@@ -112,3 +112,44 @@ def test_every_layer_matches_hf(ref):
         got = decoder_layer(acts[f"layer{i}.in"], W, i, CFG, cos, sin)
         torch.testing.assert_close(got, acts[f"layer{i}.out"], rtol=1e-4, atol=1e-4,
                                    msg=lambda m: f"layer {i}: {m}")
+
+@pytest.mark.parametrize("ref", REFS, ids=lambda r: r["name"])
+def test_forward_matches_hf(ref):
+    ids, want = ref["ids"], ref["logits"]
+    with torch.inference_mode():
+        got = forward(ids, W, CFG)                          # all positions
+        last1 = forward(ids, W, CFG, logits_to_keep=1)
+        last3 = forward(ids, W, CFG, logits_to_keep=3)
+    assert got.shape == want.shape
+    torch.testing.assert_close(got, want, rtol=1e-3, atol=1e-3)
+    assert last1.shape[1] == 1 and last3.shape[1] == 3
+    torch.testing.assert_close(last1, got[:, -1:], rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(last3, got[:, -3:], rtol=1e-4, atol=1e-4)
+
+def test_logits_to_keep_rejects_bad_values():
+    ids = torch.tensor([[1, 2, 3]])
+    with pytest.raises(AssertionError):
+        forward(ids, W, CFG, logits_to_keep=4)              # more positions than tokens
+    with pytest.raises(AssertionError):
+        forward(ids, W, CFG, logits_to_keep=-1)
+
+
+@pytest.mark.parametrize("ref", REFS, ids=lambda r: r["name"])
+def test_forward_matches_hf(ref):
+    input_ids, want = ref["input_ids"], ref["logits"]
+    with torch.inference_mode():
+        got = forward(input_ids, W, CFG)
+        last = forward(input_ids, W, CFG, logits_to_keep=1)
+    assert got.shape == want.shape
+    torch.testing.assert_close(got, want, rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(last, got[:, -1:], rtol=1e-4, atol=1e-4)    # shortcut = full version
+
+@pytest.mark.parametrize("ref", REFS, ids=lambda r: r["name"])
+def test_greedy_matches_hf(ref):
+    prompt = ref["input_ids"]                                    # [1, T]
+    want = ref["greedy_ids"].flatten()
+    T = prompt.shape[1]
+    if want.numel() > T and torch.equal(want[:T], prompt[0]):
+        want = want[T:]                                    # drop the prompt if it was stored too
+    got = greedy_generate(prompt, W, CFG, max_new_tokens=want.numel())
+    assert got == want.tolist()
