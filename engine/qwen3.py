@@ -4,6 +4,9 @@ from pathlib import Path
 from safetensors.torch import load_file
 import math
 import torch.nn.functional as F
+from engine.input_batch import InputBatch, StepInput
+from dataclasses import dataclass
+
 
 # the project folder (D:\mini-engine)
 ROOT = Path(__file__).resolve().parents[1]
@@ -32,6 +35,11 @@ def embed(ids, weights):
     """ids: [B, T] token numbers -> [B, T, hidden_size] vectors."""
     return weights["model.embed_tokens.weight"][ids]
 
+def lm_head(weights, cfg):
+    """The output matrix: the embedding table if the model ties them, else lm_head."""
+    if cfg.get("tie_word_embeddings", False):
+        return weights["model.embed_tokens.weight"]
+    return weights["lm_head.weight"]
 
 def rope_cos_sin(positions, head_dim, base, dtype=torch.float32):
     """positions: [T] whole numbers -> cos, sin: [T, head_dim]."""
@@ -109,7 +117,6 @@ def mlp(x, weights, layer):
     # [B, T, hidden]
     return (F.silu(gate) * up) @ weights[p + "down_proj.weight"].T
 
-
 def decoder_layer(x, weights, layer, cfg, cos, sin):
     """One transformer layer. x: [B, T, hidden] (residual stream) -> [B, T, hidden]."""
     p = f"model.layers.{layer}."
@@ -165,4 +172,136 @@ def greedy_stream(input_ids, weights, cfg, max_new_tokens, eos_ids=()):
 
 def greedy_generate(input_ids, weights, cfg, max_new_tokens, eos_ids=()):
     """Same as greedy_stream, but returns all new token IDs at once as a list."""
-    return list(greedy_stream(input_ids, weights, cfg, max_new_tokens, eos_ids))                                                    # [B, n or T, vocab]
+    return list(greedy_stream(input_ids, weights, cfg, max_new_tokens, eos_ids))    
+
+
+@dataclass
+class ScheduledSeq:
+    """One request's part of an engine step (used by forward_step and the tests)."""
+    slot: int          # its KV-cache slot
+    start_pos: int     # tokens of this request already in the cache (= position of its first new token)
+    token_ids: list    # new tokens to process this step (the prompt in prefill, 1 token in decode)
+
+
+def attention_step(x, weights, layer, cfg, cos, sin, cache, step):
+    """Cached attention for one engine step.
+    x: [N, hidden] = all new tokens of all requests, flattened (already normalized).
+    step: StepInput (slot, start and length of each request).
+    Writes each request's new keys/values into its cache slot, then attends to its whole slot."""
+    N = x.shape[0]
+    H, KV, D = cfg["num_attention_heads"], cfg["num_key_value_heads"], cfg["head_dim"]
+    G = H // KV
+    eps = cfg["rms_norm_eps"]
+    p = f"model.layers.{layer}.self_attn."
+
+    # A. projections, QK-norm, RoPE: all N tokens at once
+    q = (x @ weights[p + "q_proj.weight"].T).view(N, H, D)
+    k = (x @ weights[p + "k_proj.weight"].T).view(N, KV, D)
+    v = (x @ weights[p + "v_proj.weight"].T).view(N, KV, D)
+    q = apply_rope(rms_norm(q, weights[p + "q_norm.weight"], eps), cos, sin)
+    k = apply_rope(rms_norm(k, weights[p + "k_norm.weight"], eps), cos, sin)
+
+    # B. each request separately: write to its slot, read its whole slot, attend
+    out = torch.empty(N, H, D, dtype=x.dtype)
+    row = 0
+    for slot, start, n in zip(step.slots, step.starts, step.lengths):
+        end = start + n
+        rows = slice(row, row + n)
+        cache.k[layer, slot, :, start:end] = k[rows].transpose(0, 1)          # [KV, n, D]
+        cache.v[layer, slot, :, start:end] = v[rows].transpose(0, 1)
+        keys = cache.k[layer, slot, :, :end]                                  # [KV, end, D]
+        vals = cache.v[layer, slot, :, :end]
+
+        qs = q[rows].view(n, KV, G, D).permute(1, 2, 0, 3).reshape(KV, G * n, D)   # [KV, G*n, D]
+        scores = (qs @ keys.transpose(-1, -2)) / math.sqrt(D)                       # [KV, G*n, end]
+        q_pos = torch.arange(start, end).repeat(G)                                  # [G*n]
+        k_pos = torch.arange(end)                                                   # [end]
+        scores = scores.masked_fill(k_pos[None, :] > q_pos[:, None], float("-inf"))
+        probs = torch.softmax(scores.float(), dim=-1).to(x.dtype)
+
+        o = probs @ vals                                                            # [KV, G*n, D]
+        out[rows] = o.view(KV, G, n, D).permute(2, 0, 1, 3).reshape(n, H, D)        # [n, H, D]
+        row += n
+
+    # C. output projection: all N tokens at once
+    return out.reshape(N, H * D) @ weights[p + "o_proj.weight"].T                   # [N, hidden]
+
+
+def forward_batch(step, weights, cfg, cache):
+    """One engine step on a prepared StepInput. Returns logits [R, vocab], one row per request."""
+    for start, n in zip(step.starts, step.lengths):
+        assert n > 0, "a scheduled request must have at least one new token"
+        assert start + n <= cache.max_len, f"request needs {start + n} positions, slot has {cache.max_len}"
+
+    x = embed(step.input_ids, weights)                                         # [N, hidden]
+    cos, sin = rope_cos_sin(step.positions, cfg["head_dim"], cfg["rope_theta"], dtype=x.dtype)
+    eps = cfg["rms_norm_eps"]
+    num_layers = cfg["num_hidden_layers"]
+
+    for layer in range(num_layers):
+        p = f"model.layers.{layer}."
+        h = rms_norm(x, weights[p + "input_layernorm.weight"], eps)
+        a = attention_step(h, weights, layer, cfg, cos, sin, cache, step)    # writes K/V for ALL tokens
+        if layer == num_layers - 1:
+            x, a = x[step.last_rows], a[step.last_rows]   # last layer: only each request's last token
+        x = x + a
+        h = rms_norm(x, weights[p + "post_attention_layernorm.weight"], eps)
+        x = x + mlp(h, weights, layer)
+
+    x = rms_norm(x, weights["model.norm.weight"], eps)                         # [R, hidden]
+    return x @ lm_head(weights, cfg).T                                         # [R, vocab]
+
+
+def forward_step(seqs, weights, cfg, cache):
+    """List of ScheduledSeq -> logits [R, vocab]. Converts the cards into a StepInput."""
+    lengths = [len(s.token_ids) for s in seqs]
+    step = StepInput(
+        input_ids=torch.tensor([t for s in seqs for t in s.token_ids]),
+        positions=torch.tensor([p for s in seqs for p in range(s.start_pos, s.start_pos + len(s.token_ids))]),
+        slots=[s.slot for s in seqs],
+        starts=[s.start_pos for s in seqs],
+        lengths=lengths,
+        last_rows=torch.tensor(lengths).cumsum(0) - 1,
+    )
+    return forward_batch(step, weights, cfg, cache)
+
+
+@torch.inference_mode()
+def greedy_stream_batch(prompts, weights, cfg, cache, max_new_tokens, eos_ids=()):
+    """prompts: list of token-ID lists, run together through the KV cache with a persistent batch.
+    Yields (request_index, token_id) as soon as each token is chosen."""
+    assert len(prompts) <= cache.num_free, f"{len(prompts)} requests but only {cache.num_free} free slots"
+    batch = InputBatch(max_reqs=len(prompts), max_len=cache.max_len + 1)   # +1: the final token is stored, never cached
+    eos = torch.tensor(sorted(eos_ids) or [-1], dtype=torch.long)          # -1 is never a real token
+    for i, prompt in enumerate(prompts):
+        batch.add(req_id=i, prompt=prompt, slot=cache.allocate(), max_new_tokens=max_new_tokens)
+    try:
+        while batch.num_reqs > 0:
+            step = batch.prepare()
+            logits = forward_batch(step, weights, cfg, cache)                # [R, vocab]
+            next_ids = logits.argmax(dim=-1)                                 # [R]
+            batch.append_tokens(next_ids)
+
+            R = batch.num_reqs
+            generated = batch.num_tokens[:R] - batch.num_prompt[:R]
+            done = (generated >= batch.max_new[:R]) | torch.isin(next_ids, eos)
+
+            for row, (token_id, finished) in enumerate(zip(next_ids.tolist(), done.tolist())):
+                req_id = batch.req_ids[row]
+                yield req_id, token_id
+                if finished:
+                    cache.free(int(batch.slot[row]))
+                    batch.remove(req_id)            # leaves a hole: no rows shift during this loop
+            batch.condense()                        # pack the rows before the next step
+    finally:
+        for row in range(batch.num_reqs):
+            if batch.req_ids[row] is not None:
+                cache.free(int(batch.slot[row]))
+
+
+def generate_cached(prompts, weights, cfg, cache, max_new_tokens, eos_ids=()):
+    """Same as greedy_stream_batch, but returns one list of new token IDs per prompt."""
+    outputs = [[] for _ in prompts]
+    for i, token_id in greedy_stream_batch(prompts, weights, cfg, cache, max_new_tokens, eos_ids):
+        outputs[i].append(token_id)
+    return outputs                                                # [B, n or T, vocab]
