@@ -1,11 +1,17 @@
+"""Hugging Face reference outputs (FP32) that tests/test_qwen3.py compares the engine against."""
 import torch
-from pathlib import Path
 from transformers import AutoTokenizer, AutoModelForCausalLM
+from engine.config import ROOT, load_settings
 
-ROOT = Path(__file__).resolve().parents[1]
-MODEL = str(ROOT / "Qwen3-0.6B")
+# used only by this script (engine-wide settings live in config.env)
+REFERENCE_DTYPE = torch.float32    # always FP32, whatever MINI_ENGINE_DTYPE says: the tests compare against it
+NEW_TOKENS = 32                    # greedy tokens generated per case
+RANDOM_PROMPT_LEN = 64             # length of the random-token case
+OUTPUT_FILE = ROOT / "reference" / "reference_fp32.pt"
+
+MODEL = str(load_settings().model_dir)
 tok = AutoTokenizer.from_pretrained(MODEL)
-model = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.float32).eval()
+model = AutoModelForCausalLM.from_pretrained(MODEL, dtype=REFERENCE_DTYPE).eval()
 
 def chat_ids(msg):
     text = tok.apply_chat_template([{"role": "user", "content": msg}], tokenize=False,
@@ -46,15 +52,16 @@ def reference_for(name, ids):
     for h in hooks:
         h.remove()
     gen = model.generate(ids, attention_mask=torch.ones_like(ids),
-                         max_new_tokens=32, do_sample=False)
+                         max_new_tokens=NEW_TOKENS, do_sample=False)
     return {"name": name, "input_ids": ids, "logits": logits, "acts": store, "greedy_ids": gen}
 
 if __name__ == "__main__":
     cases = [("france", chat_ids("What is the capital of France?")),
              ("gpus", chat_ids("Write one sentence about GPUs.")),
              ("count", chat_ids("1, 2, 3, 4,")),
-             ("random64", random_ids(64))]
+             (f"random{RANDOM_PROMPT_LEN}", random_ids(RANDOM_PROMPT_LEN))]
     refs = [reference_for(n, ids) for n, ids in cases]
-    torch.save(refs, "reference/reference_fp32.pt")
+    OUTPUT_FILE.parent.mkdir(exist_ok=True)
+    torch.save(refs, OUTPUT_FILE)
     for r in refs:
         print(r["name"], tuple(r["input_ids"].shape), tuple(r["logits"].shape), len(r["acts"]), "recordings")

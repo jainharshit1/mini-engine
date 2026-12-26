@@ -3,3 +3,6 @@ transformers>=4.51
 safetensors
 accelerate
 pytest
+fastapi
+uvicorn
+httpx

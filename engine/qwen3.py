@@ -4,22 +4,56 @@ from pathlib import Path
 from safetensors.torch import load_file
 import math
 import torch.nn.functional as F
-from engine.input_batch import InputBatch, StepInput
-from dataclasses import dataclass
+from engine.sampling_params import SamplingParams
+from engine.attention_backends import TorchAttentionBackend
+from engine.config import ROOT, load_settings  # noqa: F401  (ROOT: tests import it from here)
 
 
-# the project folder (D:\mini-engine)
-ROOT = Path(__file__).resolve().parents[1]
-MODEL_DIR = ROOT / "Qwen3-0.6B"                     # the weights inside it
-
-
-def load_config(model_dir=MODEL_DIR):
+def load_config(model_dir=None):
+    """The model's config.json. model_dir None = MINI_ENGINE_MODEL_DIR from config.env."""
+    model_dir = load_settings().model_dir if model_dir is None else model_dir
     return json.loads((Path(model_dir) / "config.json").read_text())
 
 
-def load_weights(model_dir=MODEL_DIR, dtype=torch.float32):
-    weights = load_file(str(Path(model_dir) / "model.safetensors"))
-    return {weight_name: weight_tensor.to(dtype) for weight_name, weight_tensor in weights.items()}
+def load_weights(model_dir=None, dtype=None, device=None):
+    """Load the checkpoint in `dtype` onto `device`, merge projections, and add the RoPE table.
+    None = MINI_ENGINE_MODEL_DIR / MINI_ENGINE_DTYPE / MINI_ENGINE_DEVICE from config.env."""
+    settings = load_settings()
+    model_dir = settings.model_dir if model_dir is None else model_dir
+    dtype = settings.torch_dtype if dtype is None else dtype
+    device = settings.torch_device if device is None else device
+    weights = load_file(str(Path(model_dir) / "model.safetensors"), device=str(device))
+    weights = {weight_name: weight_tensor.to(dtype) for weight_name, weight_tensor in weights.items()}
+    merge_projections(weights)
+    add_rope_table(weights, load_config(model_dir))
+    return weights
+
+
+def merge_projections(weights):
+    """Join matrices that read the same input into one matrix, so each is one multiply:
+    q/k/v -> qkv_proj [(H + 2*KV) * D, hidden] = [4096, 1024]
+    gate/up -> gate_up_proj [2 * intermediate, hidden] = [6144, 1024]
+    Same numbers, stacked by rows; the separate entries are removed (no extra memory)."""
+    layer_ids = sorted({int(name.split(".")[2]) for name in weights if name.startswith("model.layers.")})
+    for layer in layer_ids:
+        a = f"model.layers.{layer}.self_attn."
+        weights[a + "qkv_proj.weight"] = torch.cat([weights.pop(a + "q_proj.weight"),
+                                                    weights.pop(a + "k_proj.weight"),
+                                                    weights.pop(a + "v_proj.weight")], dim=0)
+        m = f"model.layers.{layer}.mlp."
+        weights[m + "gate_up_proj.weight"] = torch.cat([weights.pop(m + "gate_proj.weight"),
+                                                        weights.pop(m + "up_proj.weight")], dim=0)
+    return weights
+
+
+def add_rope_table(weights, cfg, max_positions=None):
+    """Precompute cos, sin for every position once: [max_positions, head_dim] each.
+    Each step then just picks its rows: cos_table[position_of_token]."""
+    max_positions = max_positions or cfg["max_position_embeddings"]
+    dtype, device = weights["model.embed_tokens.weight"].dtype, weights["model.embed_tokens.weight"].device
+    cos, sin = rope_cos_sin(torch.arange(max_positions), cfg["head_dim"], cfg["rope_theta"], dtype=dtype)
+    weights["rope.cos_table"], weights["rope.sin_table"] = cos.to(device), sin.to(device)   # computed on the CPU, so equal everywhere
+    return weights
 
 
 def rms_norm(x, weight, eps):
@@ -75,10 +109,12 @@ def attention(x, weights, layer, cfg, cos, sin):
     eps = cfg["rms_norm_eps"]
     p = f"model.layers.{layer}.self_attn."
 
-    # 1. projections, cut into heads (tokens-first)
-    q = (x @ weights[p + "q_proj.weight"].T).view(B, T, H, D)
-    k = (x @ weights[p + "k_proj.weight"].T).view(B, T, KV, D)
-    v = (x @ weights[p + "v_proj.weight"].T).view(B, T, KV, D)
+    # 1. one merged projection, split into q, k, v, then cut into heads (tokens-first)
+    qkv = x @ weights[p + "qkv_proj.weight"].T                  # [B, T, (H + 2*KV) * D]
+    q, k, v = qkv.split([H * D, KV * D, KV * D], dim=-1)
+    q = q.view(B, T, H, D)
+    k = k.view(B, T, KV, D)
+    v = v.view(B, T, KV, D)
 
     # 2. QK-norm, 3. RoPE
     q = apply_rope(rms_norm(q, weights[p + "q_norm.weight"], eps), cos, sin)
@@ -95,7 +131,7 @@ def attention(x, weights, layer, cfg, cos, sin):
     # 5. scores, 6. causal mask (repeated for each group member), 7. softmax
     scores = (q @ k.transpose(-1, -2)) / \
         math.sqrt(D)                            # [B, KV, G*T, T]
-    future = torch.ones(T, T, dtype=torch.bool).triu(
+    future = torch.ones(T, T, dtype=torch.bool, device=x.device).triu(
         diagonal=1).repeat(G, 1)    # [G*T, T]
     scores = scores.masked_fill(future, float("-inf"))
     probs = torch.softmax(scores.float(), dim=-1).to(q.dtype)
@@ -112,8 +148,8 @@ def attention(x, weights, layer, cfg, cos, sin):
 def mlp(x, weights, layer):
     """SwiGLU MLP. x: [B, T, hidden] (already normalized) -> [B, T, hidden]."""
     p = f"model.layers.{layer}.mlp."
-    gate = x @ weights[p + "gate_proj.weight"].T        # [B, T, intermediate]
-    up = x @ weights[p + "up_proj.weight"].T            # [B, T, intermediate]
+    gate_up = x @ weights[p + "gate_up_proj.weight"].T  # [B, T, 2 * intermediate]
+    gate, up = gate_up.chunk(2, dim=-1)                 # [B, T, intermediate] each
     # [B, T, hidden]
     return (F.silu(gate) * up) @ weights[p + "down_proj.weight"].T
 
@@ -139,7 +175,7 @@ def forward(input_ids, weights, cfg, logits_to_keep=0):
     assert 0 <= logits_to_keep <= T, f"logits_to_keep={logits_to_keep} but sequence has {T} tokens"
 
     x = embed(input_ids, weights)                                                  # [B, T, hidden]
-    cos, sin = rope_cos_sin(torch.arange(T), cfg["head_dim"], cfg["rope_theta"], dtype=x.dtype)
+    cos, sin = weights["rope.cos_table"][:T], weights["rope.sin_table"][:T]        # [T, head_dim]
     for layer in range(cfg["num_hidden_layers"]):
         x = decoder_layer(x, weights, layer, cfg, cos, sin)
 
@@ -154,8 +190,9 @@ def forward(input_ids, weights, cfg, logits_to_keep=0):
     return x @ head.T   
 
 
-def load_eos_ids(model_dir=MODEL_DIR):
+def load_eos_ids(model_dir=None):
     """End-of-sequence token IDs from generation_config.json (an int or a list)."""
+    model_dir = load_settings().model_dir if model_dir is None else model_dir
     eos = json.loads((Path(model_dir) / "generation_config.json").read_text())["eos_token_id"]
     return set(eos) if isinstance(eos, list) else {eos}
 
@@ -166,7 +203,7 @@ def greedy_stream(input_ids, weights, cfg, max_new_tokens, eos_ids=()):
         logits = forward(input_ids, weights, cfg, logits_to_keep=1)          # [1, 1, vocab]
         next_id = logits[0, -1].argmax().item()
         yield next_id
-        input_ids = torch.cat([input_ids, torch.tensor([[next_id]], dtype=input_ids.dtype)], dim=1)
+        input_ids = torch.cat([input_ids, input_ids.new_tensor([[next_id]])], dim=1)
         if next_id in eos_ids:
             return
 
@@ -175,75 +212,74 @@ def greedy_generate(input_ids, weights, cfg, max_new_tokens, eos_ids=()):
     return list(greedy_stream(input_ids, weights, cfg, max_new_tokens, eos_ids))    
 
 
-@dataclass
-class ScheduledSeq:
-    """One request's part of an engine step (used by forward_step and the tests)."""
-    slot: int          # its KV-cache slot
-    start_pos: int     # tokens of this request already in the cache (= position of its first new token)
-    token_ids: list    # new tokens to process this step (the prompt in prefill, 1 token in decode)
-
-
-def attention_step(x, weights, layer, cfg, cos, sin, cache, step):
+def attention_step(x, weights, layer, cfg, cos, sin, cache, step, attention_backend,
+                   is_last_layer=False):
     """Cached attention for one engine step.
     x: [N, hidden] = all new tokens of all requests, flattened (already normalized).
-    step: StepInput (slot, start and length of each request).
-    Writes each request's new keys/values into its cache slot, then attends to its whole slot."""
+    step: StepInput, on the same device as x.
+    attention_backend: does step C (engine/attention_backends.py); already planned for this step.
+    cache: BlockPool (paged): k, v are [layers, num_blocks * block_size, KV, D].
+    Every token's K and V are computed and written to the cache (future steps read them).
+    Queries: every token normally; in the last layer only each request's last token, because
+    nothing else uses the other tokens' attention output there.
+    Returns [Q, hidden]: Q = N normally, Q = R (one row per request) when is_last_layer."""
     N = x.shape[0]
     H, KV, D = cfg["num_attention_heads"], cfg["num_key_value_heads"], cfg["head_dim"]
-    G = H // KV
     eps = cfg["rms_norm_eps"]
     p = f"model.layers.{layer}.self_attn."
 
-    # A. projections, QK-norm, RoPE: all N tokens at once
-    q = (x @ weights[p + "q_proj.weight"].T).view(N, H, D)
-    k = (x @ weights[p + "k_proj.weight"].T).view(N, KV, D)
-    v = (x @ weights[p + "v_proj.weight"].T).view(N, KV, D)
-    q = apply_rope(rms_norm(q, weights[p + "q_norm.weight"], eps), cos, sin)
-    k = apply_rope(rms_norm(k, weights[p + "k_norm.weight"], eps), cos, sin)
+    # A. one merged weight [(H + 2*KV) * D, hidden]: rows 0..H*D-1 make q, the rest make k and v.
+    #    K and V for ALL N tokens (the cache needs every one); queries only where used.
+    W_qkv = weights[p + "qkv_proj.weight"]
+    query_token_index = step.last_token_index_of_req if is_last_layer else slice(None)   # [R] or all N
+    if is_last_layer:
+        q = x[query_token_index] @ W_qkv[:H * D].T                            # [R, H*D]
+        k_v = x @ W_qkv[H * D:].T                                             # [N, 2*KV*D]
+    else:
+        q, k_v = (x @ W_qkv.T).split([H * D, 2 * KV * D], dim=-1)            # one multiply
+    k, v = k_v.split(KV * D, dim=-1)
+    num_queries_in_step = q.shape[0]                                          # Q = R or N
+    k = apply_rope(rms_norm(k.view(N, KV, D), weights[p + "k_norm.weight"], eps), cos, sin)
+    v = v.view(N, KV, D)
+    q = apply_rope(rms_norm(q.view(num_queries_in_step, H, D), weights[p + "q_norm.weight"], eps),
+                   cos[query_token_index], sin[query_token_index])            # [Q, H, D]
 
-    # B. each request separately: write to its slot, read its whole slot, attend
-    out = torch.empty(N, H, D, dtype=x.dtype)
-    row = 0
-    for slot, start, n in zip(step.slots, step.starts, step.lengths):
-        end = start + n
-        rows = slice(row, row + n)
-        cache.k[layer, slot, :, start:end] = k[rows].transpose(0, 1)          # [KV, n, D]
-        cache.v[layer, slot, :, start:end] = v[rows].transpose(0, 1)
-        keys = cache.k[layer, slot, :, :end]                                  # [KV, end, D]
-        vals = cache.v[layer, slot, :, :end]
+    # B. write: all N new keys/values at once; token i goes to pool row cache_slot_of_token[i]
+    cache.k[layer][step.cache_slot_of_token] = k                              # [N, KV, D]
+    cache.v[layer][step.cache_slot_of_token] = v
 
-        qs = q[rows].view(n, KV, G, D).permute(1, 2, 0, 3).reshape(KV, G * n, D)   # [KV, G*n, D]
-        scores = (qs @ keys.transpose(-1, -2)) / math.sqrt(D)                       # [KV, G*n, end]
-        q_pos = torch.arange(start, end).repeat(G)                                  # [G*n]
-        k_pos = torch.arange(end)                                                   # [end]
-        scores = scores.masked_fill(k_pos[None, :] > q_pos[:, None], float("-inf"))
-        probs = torch.softmax(scores.float(), dim=-1).to(x.dtype)
+    # C. every query attends to its request's positions 0 .. itself, read from the pool through the block tables
+    out = attention_backend.run(q, layer, cache, is_last_layer)               # [Q, H, D]
 
-        o = probs @ vals                                                            # [KV, G*n, D]
-        out[rows] = o.view(KV, G, n, D).permute(2, 0, 1, 3).reshape(n, H, D)        # [n, H, D]
-        row += n
-
-    # C. output projection: all N tokens at once
-    return out.reshape(N, H * D) @ weights[p + "o_proj.weight"].T                   # [N, hidden]
+    # D. output projection: all queries at once
+    return out.reshape(num_queries_in_step, H * D) @ weights[p + "o_proj.weight"].T   # [Q, hidden]
 
 
-def forward_batch(step, weights, cfg, cache):
-    """One engine step on a prepared StepInput. Returns logits [R, vocab], one row per request."""
-    for start, n in zip(step.starts, step.lengths):
-        assert n > 0, "a scheduled request must have at least one new token"
-        assert start + n <= cache.max_len, f"request needs {start + n} positions, slot has {cache.max_len}"
+def forward_batch(step, weights, cfg, cache, attention_backend=None):
+    """One engine step on a prepared StepInput. Returns logits [R, vocab], one row per request, on the
+    weights' device. attention_backend None = the plain torch one."""
+    attention_backend = attention_backend or TorchAttentionBackend(cfg, cache)
+    step = step.to(cache.device)                                               # CPU -> GPU (nothing to copy on the CPU)
+    for num_tokens_cached_of_req, num_new_tokens_of_req in zip(step.num_tokens_cached_of_req, step.num_new_tokens_of_req):
+        end = num_tokens_cached_of_req + num_new_tokens_of_req
+        assert num_new_tokens_of_req > 0, "a scheduled request must have at least one new token"
+        assert end <= cache.max_len_cache, f"request needs {end} positions, max_len_cache is {cache.max_len_cache}"
 
-    x = embed(step.input_ids, weights)                                         # [N, hidden]
-    cos, sin = rope_cos_sin(step.positions, cfg["head_dim"], cfg["rope_theta"], dtype=x.dtype)
+    attention_backend.plan_step(step)                                          # once: every layer has the same layout
+    x = embed(step.step_inp_tok_ids, weights)                                  # [N, hidden]
+    cos = weights["rope.cos_table"][step.position_of_token]                   # [N, head_dim]
+    sin = weights["rope.sin_table"][step.position_of_token]
     eps = cfg["rms_norm_eps"]
     num_layers = cfg["num_hidden_layers"]
 
     for layer in range(num_layers):
         p = f"model.layers.{layer}."
+        is_last_layer = layer == num_layers - 1
         h = rms_norm(x, weights[p + "input_layernorm.weight"], eps)
-        a = attention_step(h, weights, layer, cfg, cos, sin, cache, step)    # writes K/V for ALL tokens
-        if layer == num_layers - 1:
-            x, a = x[step.last_rows], a[step.last_rows]   # last layer: only each request's last token
+        a = attention_step(h, weights, layer, cfg, cos, sin, cache, step, attention_backend,
+                           is_last_layer)                                      # [N or R, hidden]
+        if is_last_layer:
+            x = x[step.last_token_index_of_req]           # last layer: only each request's last token continues
         x = x + a
         h = rms_norm(x, weights[p + "post_attention_layernorm.weight"], eps)
         x = x + mlp(h, weights, layer)
@@ -252,51 +288,36 @@ def forward_batch(step, weights, cfg, cache):
     return x @ lm_head(weights, cfg).T                                         # [R, vocab]
 
 
-def forward_step(seqs, weights, cfg, cache):
-    """List of ScheduledSeq -> logits [R, vocab]. Converts the cards into a StepInput."""
-    lengths = [len(s.token_ids) for s in seqs]
-    step = StepInput(
-        input_ids=torch.tensor([t for s in seqs for t in s.token_ids]),
-        positions=torch.tensor([p for s in seqs for p in range(s.start_pos, s.start_pos + len(s.token_ids))]),
-        slots=[s.slot for s in seqs],
-        starts=[s.start_pos for s in seqs],
-        lengths=lengths,
-        last_rows=torch.tensor(lengths).cumsum(0) - 1,
-    )
-    return forward_batch(step, weights, cfg, cache)
-
-
-@torch.inference_mode()
-def greedy_stream_batch(prompts, weights, cfg, cache, max_new_tokens, eos_ids=()):
-    """prompts: list of token-ID lists, run together through the KV cache with a persistent batch.
-    Yields (request_index, token_id) as soon as each token is chosen."""
-    assert len(prompts) <= cache.num_free, f"{len(prompts)} requests but only {cache.num_free} free slots"
-    batch = InputBatch(max_reqs=len(prompts), max_len=cache.max_len + 1)   # +1: the final token is stored, never cached
-    eos = torch.tensor(sorted(eos_ids) or [-1], dtype=torch.long)          # -1 is never a real token
-    for i, prompt in enumerate(prompts):
-        batch.add(req_id=i, prompt=prompt, slot=cache.allocate(), max_new_tokens=max_new_tokens)
+def generate_stream(prompts, params, weights, cfg, cache, eos_ids=()):
+    """Run all prompts together and yield (request_index, token_id) as each token is chosen.
+    prompts: list of token-ID lists.
+    params: one SamplingParams for every prompt, or a list with one per prompt.
+    A thin wrapper around LLMEngine: every prompt is added at the start, with a token budget
+    big enough to admit them all in the first step (continuous batching is in LLMEngine.step)."""
+    from engine.llm_engine import LLMEngine            # here, not at the top: llm_engine imports this file
+    params_of_req = list(params) if isinstance(params, (list, tuple)) else [params] * len(prompts)
+    if len(params_of_req) != len(prompts):
+        raise ValueError(f"{len(prompts)} prompts but {len(params_of_req)} SamplingParams")
+    if not prompts:
+        return
+    engine = LLMEngine(weights, cfg, eos_token_ids=eos_ids, max_num_seqs=len(prompts),
+                       max_num_batched_tokens=sum(len(p) for p in prompts),
+                       max_waiting=len(prompts), cache=cache)
+    for i, (prompt, request_params) in enumerate(zip(prompts, params_of_req)):
+        engine.add_request(i, prompt, request_params)
     try:
-        while batch.num_reqs > 0:
-            step = batch.prepare()
-            logits = forward_batch(step, weights, cfg, cache)                # [R, vocab]
-            next_ids = logits.argmax(dim=-1)                                 # [R]
-            batch.append_tokens(next_ids)
+        while engine.has_unfinished_requests():
+            for output in engine.step():
+                yield output.request_id, output.token_id
+    finally:                                            # the caller stopped early: give the slots back
+        for request_id in list(engine.scheduler.requests):
+            engine.abort_request(request_id)
 
-            R = batch.num_reqs
-            generated = batch.num_tokens[:R] - batch.num_prompt[:R]
-            done = (generated >= batch.max_new[:R]) | torch.isin(next_ids, eos)
 
-            for row, (token_id, finished) in enumerate(zip(next_ids.tolist(), done.tolist())):
-                req_id = batch.req_ids[row]
-                yield req_id, token_id
-                if finished:
-                    cache.free(int(batch.slot[row]))
-                    batch.remove(req_id)            # leaves a hole: no rows shift during this loop
-            batch.condense()                        # pack the rows before the next step
-    finally:
-        for row in range(batch.num_reqs):
-            if batch.req_ids[row] is not None:
-                cache.free(int(batch.slot[row]))
+def greedy_stream_batch(prompts, weights, cfg, cache, max_new_tokens, eos_ids=()):
+    """Greedy decoding for every prompt (temperature 0): generate_stream with fixed settings."""
+    params = SamplingParams(temperature=0.0, max_tokens=max_new_tokens)
+    yield from generate_stream(prompts, params, weights, cfg, cache, eos_ids)
 
 
 def generate_cached(prompts, weights, cfg, cache, max_new_tokens, eos_ids=()):

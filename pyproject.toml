@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mini-engine"
+version = "0.1.0"
+description = "A from-scratch inference engine for Qwen3-0.6B"
+requires-python = ">=3.10"
+dependencies = [
+    "torch",
+    "transformers>=4.51",
+    "safetensors",
+    "accelerate",
+    "fastapi",
+    "uvicorn",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "httpx"]
+gpu = ["flashinfer-python"]       # paged attention kernels: Linux + NVIDIA GPU (architecture_docs/gpu.md)
+
+[tool.setuptools.packages.find]
+include = ["engine*", "server*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

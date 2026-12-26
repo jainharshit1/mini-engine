@@ -1,36 +1,83 @@
-import sys, time, torch
+import argparse, time, torch
+from engine.attention_backends import make_attention_backend
 from transformers import AutoTokenizer
-from engine.qwen3 import (load_config, load_weights, rms_norm, ROOT,
-                          embed, rope_cos_sin, apply_rope, attention,
-                          mlp, decoder_layer, forward, greedy_generate,
-                          ScheduledSeq, forward_step, generate_cached, load_eos_ids, greedy_stream, greedy_stream_batch)
-from engine.kv_cache import KVCache
+from engine.config import describe_device, load_settings, set_torch_threads
+from engine.qwen3 import load_config, load_weights, forward, load_eos_ids, greedy_stream, generate_stream
+from engine.kv_cache import BlockPool
+from engine.sampling_params import SamplingParams
 
-MAX_NEW = 64
-MODEL_DIR = ROOT / "Qwen3-0.6B"
+# used only by this script (engine-wide settings live in config.env)
+DEFAULT_QUESTION = "What is the capital of France?"
+DEFAULT_TEMPERATURE = 0.0          # greedy, so a run is repeatable
+WARM_UP_NEW_TOKENS = 2             # one prefill step + one decode step: every GPU kernel is compiled before timing
+
+
+def warm_up(prompt, weights, cfg):
+    """Run a short request that is not timed. The first use of a GPU kernel compiles or loads it (FlashInfer
+    can take minutes the very first time on a machine), which must not count as time to first token."""
+    cache = BlockPool.for_requests(cfg, num_requests=1, max_len_cache=len(prompt) + WARM_UP_NEW_TOKENS)
+    params = SamplingParams(temperature=0.0, max_tokens=WARM_UP_NEW_TOKENS)
+    for _ in generate_stream([prompt], params, weights, cfg, cache):
+        pass
+
+
 def main():
-    args = sys.argv[1:]
-    use_cache = "--no-cache" not in args
-    question = " ".join(a for a in args if a != "--no-cache") or "What is the capital of France?"
+    settings = load_settings()
+    set_torch_threads(settings)
+    parser = argparse.ArgumentParser(description="Generate an answer with the mini engine.")
+    parser.add_argument("question", nargs="*", help="the question (default: capital of France)")
+    parser.add_argument("--no-cache", action="store_true", help="reference path without KV cache (greedy only)")
+    parser.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE, help="0 = greedy (default)")
+    parser.add_argument("--top-p", type=float, default=1.0, help="1 = off (default)")
+    parser.add_argument("--top-k", type=int, default=0, help="0 = off (default)")
+    parser.add_argument("--seed", type=int, default=None, help="fix the randomness")
+    parser.add_argument("--max-tokens", type=int, default=None,
+                        help="most new tokens (default: no limit of its own, run until EOS or --max-len-cache)")
+    parser.add_argument("--max-len-cache", type=int, default=settings.max_len_cache,
+                        help=f"most positions (prompt + output) one request may use "
+                             f"(default from config.env: {settings.max_len_cache})")
+    args = parser.parse_args()
+    use_cache = not args.no_cache
+    question = " ".join(args.question) or DEFAULT_QUESTION
+    try:
+        params = SamplingParams(temperature=args.temperature, top_p=args.top_p, top_k=args.top_k,
+                                max_tokens=args.max_tokens, seed=args.seed)
+    except ValueError as e:
+        parser.error(str(e))
+    if not use_cache and not params.is_greedy:
+        parser.error("--no-cache runs the greedy reference path; drop --temperature or the --no-cache flag")
 
     cfg, weights = load_config(), load_weights()
-    tok = AutoTokenizer.from_pretrained(str(MODEL_DIR))           # text <-> IDs only
+    tok = AutoTokenizer.from_pretrained(str(settings.model_dir))  # text <-> IDs only
     text = tok.apply_chat_template([{"role": "user", "content": question}], tokenize=False,
                                    add_generation_prompt=True, enable_thinking=False)
-    input_ids = torch.tensor([tok.encode(text)])                   # [1, T]
+    device = settings.torch_device
+    input_ids = torch.tensor([tok.encode(text)], device=device)    # [1, T]
+    room_for_output = args.max_len_cache - input_ids.shape[1] + 1   # the same rule LLMEngine.add_request uses
+    if room_for_output < 1 or (args.max_tokens or 0) > room_for_output:
+        parser.error(f"prompt ({input_ids.shape[1]} tokens) + --max-tokens does not fit --max-len-cache "
+                     f"{args.max_len_cache}: at most {max(room_for_output, 0)} new tokens fit")
     eos = load_eos_ids()
 
-    with torch.inference_mode():
-        forward(input_ids, weights, cfg, logits_to_keep=1)         # warm-up
+    if use_cache:
+        start = time.perf_counter()
+        warm_up(input_ids[0].tolist(), weights, cfg)
+        print(f"warm-up {time.perf_counter() - start:.1f} s (not counted below)")
+    else:
+        with torch.inference_mode():
+            forward(input_ids, weights, cfg, logits_to_keep=1)
 
     if use_cache:
-        cache = KVCache(cfg, num_slots=1, max_len=input_ids.shape[1] + MAX_NEW)
-        print(f"mode: KV cache ({cache.nbytes() / 1e6:.1f} MB)")
-        stream = (t for _, t in greedy_stream_batch([input_ids[0].tolist()], weights, cfg,
-                                                     cache, MAX_NEW, eos))
+        cache = BlockPool.for_requests(cfg, num_requests=1, max_len_cache=args.max_len_cache)
+        mode = "greedy" if params.is_greedy else (f"sampling: temperature {params.temperature}, "
+                                                  f"top_p {params.top_p}, top_k {params.top_k}, seed {params.seed}")
+        backend_name = make_attention_backend(settings.attention_backend, cfg, cache).name
+        print(f"device: {describe_device(device)}, {settings.torch_dtype}, attention: {backend_name}")
+        print(f"mode: KV cache ({cache.nbytes() / 1e6:.1f} MB), {mode}")
+        stream = (t for _, t in generate_stream([input_ids[0].tolist()], params, weights, cfg, cache, eos))
     else:
         print("mode: no cache")
-        stream = greedy_stream(input_ids, weights, cfg, MAX_NEW, eos)
+        stream = greedy_stream(input_ids, weights, cfg, args.max_tokens or room_for_output, eos)
 
     token_times, new_ids = [], []
     start = time.perf_counter()

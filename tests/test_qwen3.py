@@ -1,26 +1,47 @@
 import torch, pytest
+from engine.config import load_settings
 from engine.qwen3 import (load_config, load_weights, rms_norm, ROOT,
                           embed, rope_cos_sin, apply_rope, attention,
                           mlp, decoder_layer, forward, greedy_generate)
 CFG = load_config()
-W = load_weights()
+W = load_weights(dtype=torch.float32, device="cpu")   # the references are FP32 on the CPU, whatever config.env says
 REFS = torch.load(ROOT / "reference" / "reference_fp32.pt")
 
 def test_weight_shapes():
     d, h, kv = CFG["hidden_size"], CFG["num_attention_heads"], CFG["num_key_value_heads"]
     hd, ff, p = CFG["head_dim"], CFG["intermediate_size"], "model.layers.0."
     assert W["model.embed_tokens.weight"].shape == (CFG["vocab_size"], d)
-    assert W[p + "self_attn.q_proj.weight"].shape == (h * hd, d)
-    assert W[p + "self_attn.k_proj.weight"].shape == (kv * hd, d)
-    assert W[p + "self_attn.v_proj.weight"].shape == (kv * hd, d)
+    assert W[p + "self_attn.qkv_proj.weight"].shape == ((h + 2 * kv) * hd, d)     # q, k, v stacked
     assert W[p + "self_attn.o_proj.weight"].shape == (d, h * hd)
     assert W[p + "self_attn.q_norm.weight"].shape == (hd,)
     assert W[p + "self_attn.k_norm.weight"].shape == (hd,)
-    assert W[p + "mlp.gate_proj.weight"].shape == (ff, d)
-    assert W[p + "mlp.up_proj.weight"].shape == (ff, d)
+    assert W[p + "mlp.gate_up_proj.weight"].shape == (2 * ff, d)                  # gate, up stacked
     assert W[p + "mlp.down_proj.weight"].shape == (d, ff)
     if CFG["tie_word_embeddings"]:
         assert "lm_head.weight" not in W or torch.equal(W["lm_head.weight"], W["model.embed_tokens.weight"])
+
+def test_merged_weights_match_checkpoint():
+    """qkv_proj / gate_up_proj are exactly the checkpoint's matrices stacked by rows."""
+    from safetensors import safe_open
+    h, kv, hd, ff = CFG["num_attention_heads"], CFG["num_key_value_heads"], CFG["head_dim"], CFG["intermediate_size"]
+    p = "model.layers.0."
+    with safe_open(str(load_settings().model_dir / "model.safetensors"), "pt") as f:
+        raw = lambda name: f.get_tensor(p + name).to(W[p + "self_attn.qkv_proj.weight"].dtype)
+        qkv, gate_up = W[p + "self_attn.qkv_proj.weight"], W[p + "mlp.gate_up_proj.weight"]
+        assert torch.equal(qkv[:h * hd], raw("self_attn.q_proj.weight"))
+        assert torch.equal(qkv[h * hd:(h + kv) * hd], raw("self_attn.k_proj.weight"))
+        assert torch.equal(qkv[(h + kv) * hd:], raw("self_attn.v_proj.weight"))
+        assert torch.equal(gate_up[:ff], raw("mlp.gate_proj.weight"))
+        assert torch.equal(gate_up[ff:], raw("mlp.up_proj.weight"))
+
+
+def test_rope_table_matches_rope_cos_sin():
+    """The precomputed table holds exactly what rope_cos_sin computes, row by row."""
+    positions = torch.tensor([0, 1, 5, 37, 1000])
+    cos, sin = rope_cos_sin(positions, CFG["head_dim"], CFG["rope_theta"])
+    assert torch.equal(W["rope.cos_table"][positions], cos)
+    assert torch.equal(W["rope.sin_table"][positions], sin)
+
 
 def test_rms_norm_small_example():
     got = rms_norm(torch.tensor([[3.0, 4.0]]), torch.tensor([1.0, 2.0]), 0.0)

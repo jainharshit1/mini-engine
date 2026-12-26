@@ -1,0 +1,13 @@
+torch
+transformers>=4.51
+safetensors
+accelerate
+fastapi
+uvicorn
+
+[dev]
+pytest
+httpx
+
+[gpu]
+flashinfer-python
