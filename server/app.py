@@ -121,8 +121,9 @@ async def stream_answer(stream, detokenizer, model_name, num_prompt_tokens, incl
     maker = ChunkMaker(stream.request_id, model_name)
     num_output_tokens = 0
     try:
-        yield as_event(maker.chunk({"role": "assistant", "content": ""}))
         async for text, output in text_pieces(stream, detokenizer):
+            if num_output_tokens == 0:              # with the first token, not before: clients time the first message
+                yield as_event(maker.chunk({"role": "assistant", "content": ""}))
             num_output_tokens += 1
             if text:
                 yield as_event(maker.chunk({"content": text}))

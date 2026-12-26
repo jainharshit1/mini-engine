@@ -134,6 +134,7 @@ An environment variable with the same name wins over the file. All settings:
 python scripts/reference.py           # once: Hugging Face's outputs, which tests/test_qwen3.py compares with
 python -m pytest -q                   # tests that need a GPU are skipped without one
 python scripts/bench_batch.py         # tokens per second with 1, 2, 4 and 8 requests together
+python scripts/bench_engine.py mini   # the engine alone on ShareGPT prompts, to compare with vLLM
 ```
 
 First result, one request on a laptop CPU in FP32: the KV cache cut the time per token from 224 ms to 90 ms

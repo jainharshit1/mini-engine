@@ -52,6 +52,7 @@ No extra package is needed (a small `KEY=VALUE` reader in `engine/config.py`).
 |---|---|
 | `scripts/generate.py` | `DEFAULT_QUESTION`, `DEFAULT_TEMPERATURE`, `WARM_UP_NEW_TOKENS` |
 | `scripts/bench_batch.py` | `NEW_TOKENS_PER_REQUEST`, `DEFAULT_BATCH_SIZES`, `RESULTS_FILE`, `QUESTIONS` |
+| `scripts/bench_engine.py` | `NUM_NEW_TOKENS`, `NUM_REPEATS`, `DEFAULT_BATCH_SIZES`, prompt length limits, step budget, `VLLM_GPU_MEMORY_FRACTION` |
 | `scripts/debug_ttft.py` | `QUESTION`, `NEW_TOKENS_PREFILL_RUN`, `NEW_TOKENS_STREAM_RUN`, `NUM_RUNS` |
 | `scripts/serve.py` | `GRACE_SECONDS`, `WARM_UP_NEW_TOKENS` |
 | `scripts/ask_server.py` | `DEFAULT_QUESTION` |
