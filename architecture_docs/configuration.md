@@ -34,6 +34,7 @@ No extra package is needed (a small `KEY=VALUE` reader in `engine/config.py`).
 | `MINI_ENGINE_DEVICE` | `device` (`torch_device`) | `auto` = the GPU if there is one | `load_weights`, `BlockPool` (architecture_docs/gpu.md) |
 | `MINI_ENGINE_ATTENTION_BACKEND` | `attention_backend` | `auto` = `flashinfer` on a GPU if installed, else `torch` | `LLMEngine` -> `make_attention_backend` (architecture_docs/gpu.md) |
 | `MINI_ENGINE_DECODE_GRAPH` | `decode_graph` | `auto` = on with the `flashinfer` attention, else off | `LLMEngine` -> `make_decode_graphs` (architecture_docs/gpu.md) |
+| `MINI_ENGINE_MERGE_GPU_JOBS` | `merge_gpu_jobs` | `auto` = on on a GPU, else off | `LLMEngine` -> `make_merged_layer` (architecture_docs/gpu.md) |
 | `MINI_ENGINE_MAX_NUM_SEQS` | `max_num_seqs` | 8 | `LLMEngine` -> `Scheduler`, `InputBatch` |
 | `MINI_ENGINE_MAX_NUM_BATCHED_TOKENS` | `max_num_batched_tokens` | 256 | `LLMEngine` -> `Scheduler` |
 | `MINI_ENGINE_MAX_WAITING` | `max_waiting` | 64 | `LLMEngine` -> `Scheduler` |

@@ -225,12 +225,13 @@ def gpu_model(monkeypatch):
 
 @needs_flashinfer_gpu
 @torch.inference_mode()
-def test_real_recording_matches_the_normal_step(gpu_model):
+@pytest.mark.parametrize("merge_gpu_jobs", ["off", "on"])
+def test_real_recording_matches_the_normal_step(gpu_model, merge_gpu_jobs):
     """Every step of a changing batch, both ways on the same cache: the recorded logits must equal the normal ones
-    (up to BF16 rounding), also when requests get longer than they were when the recording was made."""
+    (up to BF16 rounding), with and without merged GPU jobs, also when requests get longer than they were when the recording was made."""
     weights, cfg = gpu_model
     engine = LLMEngine(weights, cfg, max_num_seqs=10, max_num_batched_tokens=64, max_len_cache=200, block_size=16,
-                       attention_backend="flashinfer", decode_graph="on")
+                       attention_backend="flashinfer", decode_graph="on", merge_gpu_jobs=merge_gpu_jobs)
     assert engine.decode_graphs.sizes == [1, 2, 4, 8, 10]
     normal = FlashInferAttentionBackend(cfg, engine.cache)
     original_run, sizes_seen, worst = engine.decode_graphs.run, set(), 0.0

@@ -35,6 +35,7 @@ def main():
     app = create_app(AsyncEngine(engine), tokenizer, model_name, api_keys, load_default_sampling(settings.model_dir))
     print(f"{model_name} ready in {time.perf_counter() - start:.1f} s on {describe_device(settings.torch_device)}, "
           f"{settings.torch_dtype}, attention: {engine.attention_backend.name}, "
+          f"merged jobs: {'off' if engine.merged_layer is None else 'on'}, "
           f"decode graph: {'off' if engine.decode_graphs is None else 'on'}, "
           f"API key {'needed' if api_keys else 'not needed (this computer only)'}")
     uvicorn.run(app, host=settings.host, port=settings.port, timeout_graceful_shutdown=GRACE_SECONDS)

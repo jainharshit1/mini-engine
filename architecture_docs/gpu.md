@@ -1,24 +1,25 @@
 # Running on a GPU: device support and attention backends
 
 Code: `engine/config.py` (`torch_device`, `torch_dtype`), `engine/attention_backends.py`, `engine/decode_graph.py`,
+`engine/merged_layer.py`,
 `StepInput.to(device)` in `engine/input_batch.py`.
-Tests: `tests/test_attention_backends.py`, `tests/test_decode_graph.py`.
+Tests: `tests/test_attention_backends.py`, `tests/test_decode_graph.py`, `tests/test_merged_layer.py`.
 
 The same code runs on a laptop CPU and on any NVIDIA GPU. Only settings change.
 
 ## Status
 
-Runs on an RTX A5000 (Dec 26, 2026) with PyTorch 2.11.0+cu128 and FlashInfer 0.6.10. First comparison with vLLM
-0.26.0, **before** recorded decode steps (ShareGPT prompts, BF16, 256 new tokens, `scripts/bench_engine.py`):
+Runs on an RTX A5000 with PyTorch 2.11.0+cu128 and FlashInfer 0.6.10. Decode speed in tokens/s, all requests together
+(ShareGPT prompts, BF16, 256 new tokens, `scripts/bench_engine.py`, Dec 26-27, 2026; in brackets: share of vLLM):
 
-| Requests | mini-engine decode tok/s | vLLM decode tok/s | We reach |
+| Requests | Job by job | Recorded | vLLM 0.26.0 |
 |---|---|---|---|
-| 1 | 56 | 366 | 15% |
-| 8 | 423 | 2,282 | 19% |
-| 32 | 1,713 | 5,815 | 29% |
-| 64 | 3,257 | 7,975 | 41% |
+| 1 | 56 (15%) | 183 (50%) | 366 |
+| 8 | 423 (19%) | 1,266 (55%) | 2,282 |
+| 32 | 1,713 (29%) | 3,917 (67%) | 5,815 |
+| 64 | 3,257 (41%) | 5,938 (74%) | 7,975 |
 
-Recorded decode steps (below) were written after this and are **not measured on a GPU yet**.
+Merged GPU jobs (below) were written after this and are **not measured on a GPU yet**.
 
 ## Settings
 
@@ -28,6 +29,7 @@ Recorded decode steps (below) were written after this and are **not measured on 
 | `MINI_ENGINE_DTYPE` | `auto`, `float32`, `bfloat16`, `float16` | CPU: `float32`. GPU: `bfloat16` if the hardware has it, else `float16` |
 | `MINI_ENGINE_ATTENTION_BACKEND` | `auto`, `torch`, `flashinfer` | `flashinfer` on a GPU if installed, else `torch` (with a warning on a GPU) |
 | `MINI_ENGINE_DECODE_GRAPH` | `auto`, `on`, `off` | on with the `flashinfer` attention, else off |
+| `MINI_ENGINE_MERGE_GPU_JOBS` | `auto`, `on`, `off` | on on a GPU, else off |
 
 | Machine | device | dtype | attention |
 |---|---|---|---|
@@ -141,6 +143,47 @@ its recording mode the launch size depends only on $S$; `FlashInferRecordedDecod
 Recordings live in memory only and are made again at every start. The space for results passed between jobs is
 shared by all sizes, because only one recording runs at a time.
 
+## Merged GPU jobs (`engine/merged_layer.py`)
+
+**Why.** After recording, a step was 5.35 ms with 1 request: 0.64 ms of Python and 4.71 ms of GPU replay (64 requests:
+0.88 and 9.20 ms). The GPU still ran about 1,500 small jobs, about 53 per layer:
+
+| Part of a layer | Jobs as ordinary PyTorch |
+|---|---|
+| 4 RMSNorms, 8 each | 32 |
+| RoPE on Q and K | 10 |
+| matrix multiplies | 4 |
+| K and V into the cache | 2 |
+| SiLU, multiply, two additions | 4 |
+| attention kernel | 1 |
+
+Every job has a start-up cost, and writes its whole result to memory for the next one to read back.
+
+**What.** `torch.compile` turns a function into a few kernels that each do several of these steps. We compile the two
+stretches of a layer that are only math:
+
+| Piece | Input | Output |
+|---|---|---|
+| `before_attention`: RMSNorm, QKV multiply, QK-norm, RoPE | $x\ [N, 1024]$ | $q\ [N, 16, 128]$, $k, v\ [N, 8, 128]$ |
+| *not compiled:* write $k, v$ into the cache; attention kernel | $q$ | $[N, 16, 128]$ |
+| `after_attention`: output multiply, add, RMSNorm, MLP, add | $x$, attention output | $x\ [N, 1024]$ |
+
+Two more compiled functions complete the step ($R$ = requests):
+
+| Piece | Input | Output |
+|---|---|---|
+| `before_attention_last_layer`: only in steps with a prefill | $x\ [N, 1024]$ | $q\ [R, 16, 128]$, $k, v\ [N, 8, 128]$ |
+| `final_scores`: RMSNorm, output matrix | $x\ [R, 1024]$ | logits $[R, 151936]$ |
+
+In the last layer only each request's last token goes on, so its queries and MLP run for $R$ tokens instead of $N$,
+while K and V are still made for all $N$. In a decode step every token is a last token, and the normal version is used.
+
+The weights are arguments, so all layers share the same compiled code. The compiler makes one version for the first
+size it sees, one for all other sizes, and special ones where a size is 1. `MergedLayer.compile_ahead` triggers all of
+them at startup, so no user ever waits for the compiler.
+
+The first start on a machine compiles for a while; the result is kept in the temporary folder (`TMPDIR`) for later starts.
+
 ## Install and run (Linux, Python 3.11+)
 
 **Which versions?** `nvidia-smi` shows the newest CUDA version the driver supports. PyTorch's and FlashInfer's newest
@@ -165,7 +208,7 @@ Then, for both:
 
 ```bash
 hf download Qwen/Qwen3-0.6B --local-dir Qwen3-0.6B
-python -m pytest -q tests/test_attention_backends.py tests/test_decode_graph.py    # nothing should be skipped
+python -m pytest -q tests/test_attention_backends.py tests/test_decode_graph.py tests/test_merged_layer.py    # nothing should be skipped
 python scripts/generate.py
 python scripts/bench_batch.py --save
 ```
@@ -190,5 +233,4 @@ MINI_ENGINE_ATTENTION_BACKEND=torch python scripts/bench_batch.py --save
 ## Not done yet
 
 - our own paged attention kernel in Triton, as a third backend
-- fused RMSNorm / RoPE / MLP kernels (fewer and cheaper jobs)
 - faster steps that mix prefill and decode (they are not recorded)

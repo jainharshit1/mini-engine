@@ -63,7 +63,8 @@ def load_mini_engine(settings, max_num_seqs):
     recorded = "off" if decode_graphs is None else (f"{len(decode_graphs.sizes)} sizes, recorded in "
                                                     f"{decode_graphs.seconds_to_record:.1f} s")
     return (f"mini-engine, {describe_device(settings.torch_device)}, {settings.torch_dtype}, "
-            f"attention: {engine.attention_backend.name}, decode graph: {recorded}"), engine
+            f"attention: {engine.attention_backend.name}, merged jobs: {'off' if engine.merged_layer is None else 'on'}, "
+            f"decode graph: {recorded}"), engine
 
 
 def run_mini_engine(engine, prompts, num_new_tokens):

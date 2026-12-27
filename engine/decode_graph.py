@@ -79,8 +79,8 @@ class DecodeGraphRunner:
     """All recordings of one engine. The weights and the KV cache must stay where they are: their addresses are
     part of the recordings."""
 
-    def __init__(self, weights, cfg, cache, max_num_seqs):
-        self.weights, self.cfg, self.cache = weights, cfg, cache
+    def __init__(self, weights, cfg, cache, max_num_seqs, merged_layer=None):
+        self.weights, self.cfg, self.cache, self.merged_layer = weights, cfg, cache, merged_layer
         self.sizes = sizes_to_record(max_num_seqs)
         self.buffers_of_size, self.attention_of_size = {}, {}
         self.recording_of_size, self.logits_of_size = {}, {}
@@ -95,9 +95,10 @@ class DecodeGraphRunner:
             buffers = DecodeInputBuffers(size, self.cache)   # only dummies: recording touches no request's blocks
             attention = FlashInferRecordedDecode(self.cfg, self.cache, size, workspace)
             attention.plan(buffers)
-            compute = partial(compute_logits, buffers, self.weights, self.cfg, self.cache, attention)
-            compute()                                        # not recorded: loads the kernels, which must not happen
-                                                             # in the middle of a recording
+            compute = partial(compute_logits, buffers, self.weights, self.cfg, self.cache, attention,
+                              self.merged_layer)
+            compute()                                        # not recorded: compiles and loads the kernels, which
+                                                             # must not happen in the middle of a recording
             self.recording_of_size[size], self.logits_of_size[size] = self._record(compute)
             self.buffers_of_size[size], self.attention_of_size[size] = buffers, attention
         self.seconds_to_record = time.perf_counter() - start
@@ -126,7 +127,7 @@ class DecodeGraphRunner:
         return self.logits_of_size[size][:num_reqs]
 
 
-def make_decode_graphs(mode, weights, cfg, cache, attention_backend, max_num_seqs):
+def make_decode_graphs(mode, weights, cfg, cache, attention_backend, max_num_seqs, merged_layer=None):
     """mode: "off", "on", or "auto" (on whenever it can run here). Returns a DecodeGraphRunner, or None."""
     if mode == OFF:
         return None
@@ -135,6 +136,6 @@ def make_decode_graphs(mode, weights, cfg, cache, attention_backend, max_num_seq
             return None
         raise ValueError(f"MINI_ENGINE_DECODE_GRAPH=on needs the flashinfer attention backend on an NVIDIA GPU, "
                          f"this engine uses {attention_backend.name} on {cache.device}")
-    runner = DecodeGraphRunner(weights, cfg, cache, max_num_seqs)
+    runner = DecodeGraphRunner(weights, cfg, cache, max_num_seqs, merged_layer)
     runner.record_all_sizes()
     return runner

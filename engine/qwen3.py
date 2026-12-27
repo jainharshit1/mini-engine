@@ -148,10 +148,13 @@ def attention(x, weights, layer, cfg, cos, sin):
 def mlp(x, weights, layer):
     """SwiGLU MLP. x: [B, T, hidden] (already normalized) -> [B, T, hidden]."""
     p = f"model.layers.{layer}.mlp."
-    gate_up = x @ weights[p + "gate_up_proj.weight"].T  # [B, T, 2 * intermediate]
-    gate, up = gate_up.chunk(2, dim=-1)                 # [B, T, intermediate] each
-    # [B, T, hidden]
-    return (F.silu(gate) * up) @ weights[p + "down_proj.weight"].T
+    return mlp_from_weights(x, weights[p + "gate_up_proj.weight"], weights[p + "down_proj.weight"])
+
+
+def mlp_from_weights(x, W_gate_up, W_down):
+    """The same with the layer's two matrices given directly. x: [..., hidden] -> [..., hidden]."""
+    gate, up = (x @ W_gate_up.T).chunk(2, dim=-1)       # [..., intermediate] each
+    return (F.silu(gate) * up) @ W_down.T
 
 def decoder_layer(x, weights, layer, cfg, cos, sin):
     """One transformer layer. x: [B, T, hidden] (residual stream) -> [B, T, hidden]."""
@@ -255,9 +258,10 @@ def attention_step(x, weights, layer, cfg, cos, sin, cache, step, attention_back
     return out.reshape(num_queries_in_step, H * D) @ weights[p + "o_proj.weight"].T   # [Q, hidden]
 
 
-def forward_batch(step, weights, cfg, cache, attention_backend=None):
+def forward_batch(step, weights, cfg, cache, attention_backend=None, merged_layer=None):
     """One engine step on a prepared StepInput. Returns logits [R, vocab], one row per request, on the
-    weights' device. attention_backend None = the plain torch one."""
+    weights' device. attention_backend None = the plain torch one.
+    merged_layer: a MergedLayer (engine/merged_layer.py) = fewer, bigger GPU jobs; None = ordinary PyTorch."""
     attention_backend = attention_backend or TorchAttentionBackend(cfg, cache)
     step = step.to(cache.device)                                               # CPU -> GPU (nothing to copy on the CPU)
     for num_tokens_cached_of_req, num_new_tokens_of_req in zip(step.num_tokens_cached_of_req, step.num_new_tokens_of_req):
@@ -266,10 +270,10 @@ def forward_batch(step, weights, cfg, cache, attention_backend=None):
         assert end <= cache.max_len_cache, f"request needs {end} positions, max_len_cache is {cache.max_len_cache}"
 
     attention_backend.plan_step(step)                                          # once: every layer has the same layout
-    return compute_logits(step, weights, cfg, cache, attention_backend)
+    return compute_logits(step, weights, cfg, cache, attention_backend, merged_layer)
 
 
-def compute_logits(step, weights, cfg, cache, attention_backend):
+def compute_logits(step, weights, cfg, cache, attention_backend, merged_layer=None):
     """The model itself: only work for the device, no decision and no copy from the CPU, so that a decode step can
     be recorded (engine/decode_graph.py). step: a StepInput on the device, or DecodeInputBuffers.
     The attention is already planned. Returns logits [R, vocab]."""
@@ -278,10 +282,17 @@ def compute_logits(step, weights, cfg, cache, attention_backend):
     sin = weights["rope.sin_table"][step.position_of_token]
     eps = cfg["rms_norm_eps"]
     num_layers = cfg["num_hidden_layers"]
+    every_token_is_a_last_token = isinstance(step.last_token_index_of_req, slice)     # a recorded decode step
 
     for layer in range(num_layers):
         p = f"model.layers.{layer}."
         is_last_layer = layer == num_layers - 1
+        if merged_layer is not None:                                           # the same math in fewer GPU jobs
+            if is_last_layer and not every_token_is_a_last_token:
+                x = merged_layer.run_last_layer_of_prefill(x, weights, cos, sin, cache, step, attention_backend)
+            else:
+                x = merged_layer.run(x, weights, layer, cos, sin, cache, step, attention_backend, is_last_layer)
+            continue
         h = rms_norm(x, weights[p + "input_layernorm.weight"], eps)
         a = attention_step(h, weights, layer, cfg, cos, sin, cache, step, attention_backend,
                            is_last_layer)                                      # [N or R, hidden]
@@ -291,6 +302,8 @@ def compute_logits(step, weights, cfg, cache, attention_backend):
         h = rms_norm(x, weights[p + "post_attention_layernorm.weight"], eps)
         x = x + mlp(h, weights, layer)
 
+    if merged_layer is not None:
+        return merged_layer.final_scores(x, weights)                           # [R, vocab]
     x = rms_norm(x, weights["model.norm.weight"], eps)                         # [R, hidden]
     return x @ lm_head(weights, cfg).T                                         # [R, vocab]
 
