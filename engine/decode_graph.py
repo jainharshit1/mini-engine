@@ -38,11 +38,14 @@ class DecodeInputBuffers:
         position_of_token         [S] on the device: its position in the request
         cache_slot_of_token       [S] on the device: pool row where its K/V is written
         last_token_index_of_req   "every row": with 1 token per request, each token is its request's last one
-    and the attention tables, built on the CPU every step (the kernel's plan reads them there and copies them
-    into its own fixed tensors on the GPU):
-        first_block_index_of_req  [S+1] request r owns block_ids[first[r] : first[r+1]]
-        block_ids                 [P + S - R] all block tables one after another; 1 padding block per dummy
-        len_last_block_of_req     [S] positions used in each request's last block, 1 .. block_size"""
+    and the attention tables, built on the CPU every step (the kernel's plan copies them into its own fixed tensors):
+        first_block_index_of_req  [S+1] on the CPU: request r owns block_ids[first[r] : first[r+1]]
+        block_ids                 [P + S - R] on the device: all block tables, one after another; 1 padding block per dummy
+        len_last_block_of_req     [S] on the CPU: positions used in each request's last block, 1 .. block_size
+
+    An ordinary copy to the GPU makes the CPU wait until the GPU has finished everything launched before. That would
+    undo preparing a step ahead, so values go through pinned memory (CPU memory the GPU reads by itself) with
+    non_blocking copies. Pinned memory may be refilled only after the GPU has read it: inputs_copied tells when."""
 
     def __init__(self, num_rows, cache):
         self.num_rows, self.block_size = num_rows, cache.block_size
@@ -51,10 +54,23 @@ class DecodeInputBuffers:
         self.token_inputs = torch.zeros(3, num_rows, dtype=torch.long, device=cache.device)   # one tensor = one copy
         self.step_inp_tok_ids, self.position_of_token, self.cache_slot_of_token = self.token_inputs   # views of it
         self.last_token_index_of_req = slice(None)
+        on_gpu = cache.device.type == "cuda"
+        self.pinned_token_inputs = torch.zeros(3, num_rows, dtype=torch.long, pin_memory=on_gpu)
+        self.pinned_row_in_previous_step = torch.zeros(num_rows, dtype=torch.long, pin_memory=on_gpu)
+        self.row_in_previous_step = torch.zeros(num_rows, dtype=torch.long, device=cache.device)
+        max_num_block_ids = num_rows * cache.max_blocks_per_req
+        self.pinned_block_ids = torch.zeros(max_num_block_ids, dtype=torch.int32, pin_memory=on_gpu)
+        self.all_block_ids = torch.zeros(max_num_block_ids, dtype=torch.int32, device=cache.device)
+        self.inputs_copied = torch.cuda.Event() if on_gpu else None
         self.fill(None)
 
-    def fill(self, step):
-        """Copy one decode step in: rows 0 .. R-1 are its requests, the rest are dummies. None = only dummies."""
+    def fill(self, step, token_ids_on_gpu=None, row_in_previous_step=None):
+        """Copy one decode step in: rows 0 .. R-1 are its requests, the rest are dummies. None = only dummies.
+        When the previous step's tokens are not known to the CPU yet, they are taken from the device:
+            token_ids_on_gpu      [R of the previous step] the tokens it chose
+            row_in_previous_step  R entries: where each request of this step was in the previous one"""
+        if self.inputs_copied is not None:
+            self.inputs_copied.synchronize()                 # normally long done
         num_reqs = 0 if step is None else len(step.num_new_tokens_of_req)                       # R
         num_dummies = self.num_rows - num_reqs
         assert num_dummies >= 0, f"{num_reqs} requests do not fit {self.num_rows} recorded rows"
@@ -69,10 +85,23 @@ class DecodeInputBuffers:
             num_blocks_of_req = torch.cat([step.num_blocks_of_req, num_blocks_of_req])
             block_ids = torch.cat([step.block_ids, block_ids])
             len_last_block_of_req = torch.cat([step.len_last_block_of_req, len_last_block_of_req])
-        self.token_inputs.copy_(token_inputs)
+        self.pinned_token_inputs.copy_(token_inputs)
+        self.token_inputs.copy_(self.pinned_token_inputs, non_blocking=True)
+        if token_ids_on_gpu is not None:
+            self.pinned_row_in_previous_step[:num_reqs] = torch.tensor(row_in_previous_step)
+            self.row_in_previous_step.copy_(self.pinned_row_in_previous_step, non_blocking=True)
+            self.step_inp_tok_ids[:num_reqs] = token_ids_on_gpu[self.row_in_previous_step[:num_reqs]]
         self.first_block_index_of_req = running_total_from_zero(num_blocks_of_req)              # int32
-        self.block_ids = block_ids.to(torch.int32)
+        num_block_ids = len(block_ids)
+        self.pinned_block_ids[:num_block_ids] = block_ids
+        self.block_ids = self.all_block_ids[:num_block_ids]
+        self.block_ids.copy_(self.pinned_block_ids[:num_block_ids], non_blocking=True)
         self.len_last_block_of_req = len_last_block_of_req.to(torch.int32)
+
+    def mark_copied(self):
+        """Call after the last copy of a step was launched (the attention plan's included)."""
+        if self.inputs_copied is not None:
+            self.inputs_copied.record()
 
 
 class DecodeGraphRunner:
@@ -116,13 +145,16 @@ class DecodeGraphRunner:
         num_new_tokens_of_req = step.num_new_tokens_of_req
         return len(num_new_tokens_of_req) <= self.sizes[-1] and all(n == 1 for n in num_new_tokens_of_req)
 
-    def run(self, step):
-        """One decode step (a StepInput still on the CPU) -> logits [R, vocab] on the device.
+    def run(self, step, token_ids_on_gpu=None, row_in_previous_step=None):
+        """One decode step (a StepInput still on the CPU) -> logits [R, vocab] on the device. Only launched: the CPU
+        does not wait for the result. The last two arguments: see DecodeInputBuffers.fill.
         They are a view of the recording's output tensor: use them before the next step overwrites it."""
         num_reqs = len(step.num_new_tokens_of_req)                                    # R
         size = next(size for size in self.sizes if size >= num_reqs)                  # S
-        self.buffers_of_size[size].fill(step)
-        self.attention_of_size[size].plan(self.buffers_of_size[size])                 # on the CPU: cannot be recorded
+        buffers = self.buffers_of_size[size]
+        buffers.fill(step, token_ids_on_gpu, row_in_previous_step)
+        self.attention_of_size[size].plan(buffers)                                    # on the CPU: cannot be recorded
+        buffers.mark_copied()
         self.recording_of_size[size].replay()                                         # one launch for the whole model
         return self.logits_of_size[size][:num_reqs]
 

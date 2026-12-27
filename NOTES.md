@@ -196,12 +196,14 @@ These two parts are first versions. Come back to both.
 **Status.** Runs on the RTX A5000 since Dec 26 (FlashInfer 0.6.10). Decode was 15% (1 request) to 41% (64) of vLLM's
 speed: 17 of each step's 18 ms went into launching jobs from Python. Since Dec 27 pure decode steps are recorded and
 replayed (`engine/decode_graph.py`): 50% (1) to 74% (64) of vLLM. Then the small jobs of a layer were merged
-(`engine/merged_layer.py`); not measured on a GPU yet.
+(`engine/merged_layer.py`): 76% (1) to 95% (64). Then the next step is launched while the GPU runs this one
+(`MINI_ENGINE_PREPARE_AHEAD`); not measured on a GPU yet.
 
 - [x] Run `tests/test_attention_backends.py` and `tests/test_decode_graph.py` on a GPU: nothing may be skipped.
 - [x] Measure decode with and without `MINI_ENGINE_DECODE_GRAPH`.
-- [ ] Measure `MINI_ENGINE_MERGE_GPU_JOBS` on the GPU: speed, number of GPU jobs per step, compile time.
-- [ ] Prepare the next step while the GPU runs this one (0.6 to 0.9 ms of Python per step, the GPU waits).
+- [x] Measure `MINI_ENGINE_MERGE_GPU_JOBS` on the GPU.
+- [ ] Measure `MINI_ENGINE_PREPARE_AHEAD` on the GPU.
+- [ ] Merge across layers: the addition that ends a layer with the RMSNorm that starts the next one.
 - [ ] Steps that mix prefill and decode are not recorded: with real traffic, measure how many there are.
 - [ ] Compare answers with the `torch` backend; on a T4 also check that FP16 does not overflow.
 - [ ] Benchmark `flashinfer` against `torch` and record both in `results.md`.

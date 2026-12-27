@@ -4,6 +4,9 @@ from functools import cached_property
 import torch
 from engine.sampling_params import SamplingParams
 
+UNKNOWN_TOKEN_ID = -1          # a sampled token the CPU has not read from the GPU yet
+
+
 @dataclass
 class StepInput:
     """Everything the model needs for one engine step, already flattened.
@@ -167,20 +170,32 @@ class InputBatch:
         self.block_table[row, start:end] = torch.tensor(new_block_ids, dtype=torch.long)
         self.num_blocks_of_req[row] = end
 
-    def append_tokens(self, next_ids, samples_token_of_req=None):
-        """After a step: the tokens fed are now cached (c += n), and every request that sampled a real token
-        (samples_token_of_req, from prepare(); None = all) stores it. A request in the middle of its prompt
-        stores nothing: its sampled token is discarded. The default plan for the next step is then
-        'all uncached tokens' (the scheduler overwrites it)."""
+    def mark_launched(self, samples_token_of_req):
+        """A step was launched: its tokens count as cached from now on (c += n), and every request that samples
+        (samples_token_of_req [R], from prepare()) gets a place for its new token. The token itself is not known
+        yet: the place holds UNKNOWN_TOKEN_ID until store_tokens(). A request in the middle of its prompt gets no
+        place: its sampled token is discarded. The default plan for the next step is then 'all uncached tokens'
+        (the scheduler overwrites it)."""
         assert not self.empty_rows
         R = self.num_reqs
-        if samples_token_of_req is None:
-            samples_token_of_req = torch.ones(R, dtype=torch.bool)
         self.num_tokens_cached_of_req[:R] += self.num_tokens_to_run_of_req[:R]
-        rows = samples_token_of_req.nonzero().flatten()                         # [S] rows that sampled
-        self.token_ids[rows, self.num_tokens[rows]] = next_ids[rows]
+        rows = samples_token_of_req.nonzero().flatten()                         # rows that sample
+        self.token_ids[rows, self.num_tokens[rows]] = UNKNOWN_TOKEN_ID
         self.num_tokens[rows] += 1
         self.num_tokens_to_run_of_req[:R] = self.num_tokens[:R] - self.num_tokens_cached_of_req[:R]
+
+    def store_tokens(self, rows, positions, token_ids):
+        """Write sampled tokens into their places. Three lists: table row, position in the request, token ID."""
+        if rows:
+            self.token_ids[rows, positions] = torch.tensor(token_ids, dtype=torch.long)
+
+    def append_tokens(self, next_ids, samples_token_of_req=None):
+        """Both at once, for a caller that already knows the tokens (samples_token_of_req None = all sample)."""
+        if samples_token_of_req is None:
+            samples_token_of_req = torch.ones(self.num_reqs, dtype=torch.bool)
+        self.mark_launched(samples_token_of_req)
+        rows = samples_token_of_req.nonzero().flatten()
+        self.store_tokens(rows.tolist(), (self.num_tokens[rows] - 1).tolist(), next_ids[rows].tolist())
 
     def remove(self, req_id):
         """Empty the request's row, leaving a hole. Must be followed by condense()."""

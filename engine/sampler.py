@@ -9,7 +9,8 @@ Inputs are per-request columns of the InputBatch table, sliced to the running ro
     generator    R entries: a torch.Generator (seeded request, on the logits' device) or None
 The columns live on the CPU (the InputBatch table); logits may be on a GPU. The yes/no questions about the
 columns are answered on the CPU (asking the GPU would make the CPU wait for it), then the columns are copied
-to the logits' device, where all the math happens.
+to the logits' device, where all the math happens. The copies are non_blocking: an ordinary copy would make the CPU
+wait until the GPU has finished everything launched before (engine/llm_engine.py launches the next step early).
 """
 import torch
 
@@ -21,7 +22,8 @@ def sample(logits, temperature, top_k, top_p, generator):
     if bool(is_greedy.all()):
         return greedy_ids                                                    # fast path: nothing random
 
-    is_greedy, temperature = is_greedy.to(logits.device), temperature.to(logits.device)
+    is_greedy = is_greedy.to(logits.device, non_blocking=True)
+    temperature = temperature.to(logits.device, non_blocking=True)
 
     # 1. temperature: divide each row's scores (greedy rows divide by 1; their result is replaced below)
     logits = logits.float() / torch.where(is_greedy, 1.0, temperature)[:, None]
@@ -38,7 +40,7 @@ def apply_top_k_top_p(logits, top_k, top_p):
     use_top_k, use_top_p = bool((top_k > 0).any()), bool((top_p < 1).any())
     if not (use_top_k or use_top_p):
         return logits
-    top_k, top_p = top_k.to(logits.device), top_p.to(logits.device)
+    top_k, top_p = top_k.to(logits.device, non_blocking=True), top_p.to(logits.device, non_blocking=True)
     V = logits.shape[-1]
     sorted_logits, sorted_token_ids = logits.sort(dim=-1)                    # [R, V] ascending: best token is last
 
@@ -69,7 +71,8 @@ def draw_from_probs(probs, generator):
         exp_noise.exponential_()
     else:
         if unseeded_rows:
-            exp_noise[unseeded_rows] = torch.empty(len(unseeded_rows), probs.shape[-1],
+            rows = torch.tensor(unseeded_rows).to(probs.device, non_blocking=True)
+            exp_noise[rows] = torch.empty(len(unseeded_rows), probs.shape[-1],
                                                    device=probs.device).exponential_()
         for row, g in enumerate(generator):
             if g is not None:

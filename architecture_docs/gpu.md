@@ -3,7 +3,8 @@
 Code: `engine/config.py` (`torch_device`, `torch_dtype`), `engine/attention_backends.py`, `engine/decode_graph.py`,
 `engine/merged_layer.py`,
 `StepInput.to(device)` in `engine/input_batch.py`.
-Tests: `tests/test_attention_backends.py`, `tests/test_decode_graph.py`, `tests/test_merged_layer.py`.
+Tests: `tests/test_attention_backends.py`, `tests/test_decode_graph.py`, `tests/test_merged_layer.py`,
+`tests/test_prepare_ahead.py`.
 
 The same code runs on a laptop CPU and on any NVIDIA GPU. Only settings change.
 
@@ -12,14 +13,15 @@ The same code runs on a laptop CPU and on any NVIDIA GPU. Only settings change.
 Runs on an RTX A5000 with PyTorch 2.11.0+cu128 and FlashInfer 0.6.10. Decode speed in tokens/s, all requests together
 (ShareGPT prompts, BF16, 256 new tokens, `scripts/bench_engine.py`, Dec 26-27, 2026; in brackets: share of vLLM):
 
-| Requests | Job by job | Recorded | vLLM 0.26.0 |
-|---|---|---|---|
-| 1 | 56 (15%) | 183 (50%) | 366 |
-| 8 | 423 (19%) | 1,266 (55%) | 2,282 |
-| 32 | 1,713 (29%) | 3,917 (67%) | 5,815 |
-| 64 | 3,257 (41%) | 5,938 (74%) | 7,975 |
+| Requests | Job by job | Recorded | + merged jobs | vLLM 0.26.0 |
+|---|---|---|---|---|
+| 1 | 56 (15%) | 183 (50%) | 277 (76%) | 366 |
+| 8 | 423 (19%) | 1,266 (55%) | 1,871 (82%) | 2,282 |
+| 32 | 1,713 (29%) | 3,917 (67%) | 5,329 (92%) | 5,815 |
+| 64 | 3,257 (41%) | 5,938 (74%) | 7,581 (95%) | 7,975 |
 
-Merged GPU jobs (below) were written after this and are **not measured on a GPU yet**.
+Prefill in ms with merged jobs: 13.7 / 23.4 / 125.1 / 266.7; vLLM: 9.2 / 29.3 / 136.7 / 271.9.
+Preparing a step ahead (below) was written after this and is **not measured on a GPU yet**.
 
 ## Settings
 
@@ -30,6 +32,7 @@ Merged GPU jobs (below) were written after this and are **not measured on a GPU 
 | `MINI_ENGINE_ATTENTION_BACKEND` | `auto`, `torch`, `flashinfer` | `flashinfer` on a GPU if installed, else `torch` (with a warning on a GPU) |
 | `MINI_ENGINE_DECODE_GRAPH` | `auto`, `on`, `off` | on with the `flashinfer` attention, else off |
 | `MINI_ENGINE_MERGE_GPU_JOBS` | `auto`, `on`, `off` | on on a GPU, else off |
+| `MINI_ENGINE_PREPARE_AHEAD` | `auto`, `on`, `off` | on when decode steps are recorded, else off |
 
 | Machine | device | dtype | attention |
 |---|---|---|---|
@@ -184,6 +187,41 @@ them at startup, so no user ever waits for the compiler.
 
 The first start on a machine compiles for a while; the result is kept in the temporary folder (`TMPDIR`) for later starts.
 
+## Preparing a step ahead (`LLMEngine.step`)
+
+**Why.** With merged jobs a step was 3.51 ms with 1 request, of which 0.68 ms were Python (64 requests: 7.74 and
+0.95 ms). The GPU waited during that time.
+
+```
+waiting:  [Python][ GPU step 1 ][Python][ GPU step 2 ]
+ahead:    [Python][ GPU step 1 ][ GPU step 2 ][ GPU step 3 ]
+                  [Python: 2   ][Python: 3   ]
+```
+
+**What.** `step()` has two halves. `_launch_step()` plans a step and starts it without waiting; `_collect_step()` waits for
+its tokens, stores them and finds who is finished. With `MINI_ENGINE_PREPARE_AHEAD` the next step is launched before
+this one is collected. Its input tokens are not known to Python yet, so they are copied inside the GPU:
+
+$$\text{step\_inp\_tok\_ids}[r] = \text{next\_ids\_on\_gpu}[\text{row\_in\_previous\_step}[r]]$$
+
+`next_ids_on_gpu` is $[R_{previous}]$, `row_in_previous_step` is $[R]$: rows move when a request leaves.
+In the table, a token that was not read yet is `UNKNOWN_TOKEN_ID`.
+
+**When.** Only if the next step is certain to be plain decoding: everybody has 1 token to run, no waiting request has a
+free row, and there are enough free blocks that nobody is preempted. Otherwise the engine waits as before.
+
+| Case | What happens |
+|---|---|
+| `max_tokens` reached | known in advance: the request gives back its row and blocks before the next step is planned |
+| end or stop token | known one step late: the request's token in the step already launched is thrown away |
+| abort | the same |
+| freed blocks | may be reused at once: the GPU runs steps in order, so the new owner writes later |
+| prefix caching | a block is registered when all its tokens are known |
+
+**Copies.** An ordinary CPU-to-GPU copy makes the CPU wait for all earlier GPU work, which would undo the gain. So inputs go
+through pinned memory with `non_blocking` copies, FlashInfer's `plan()` gets the block IDs already on the GPU, and an
+event tells when the pinned memory may be refilled. `test_launching_does_not_wait_for_the_gpu` checks this.
+
 ## Install and run (Linux, Python 3.11+)
 
 **Which versions?** `nvidia-smi` shows the newest CUDA version the driver supports. PyTorch's and FlashInfer's newest
@@ -208,7 +246,7 @@ Then, for both:
 
 ```bash
 hf download Qwen/Qwen3-0.6B --local-dir Qwen3-0.6B
-python -m pytest -q tests/test_attention_backends.py tests/test_decode_graph.py tests/test_merged_layer.py    # nothing should be skipped
+python -m pytest -q tests/test_attention_backends.py tests/test_decode_graph.py tests/test_merged_layer.py tests/test_prepare_ahead.py    # nothing should be skipped
 python scripts/generate.py
 python scripts/bench_batch.py --save
 ```

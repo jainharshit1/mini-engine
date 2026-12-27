@@ -64,7 +64,8 @@ def load_mini_engine(settings, max_num_seqs):
                                                     f"{decode_graphs.seconds_to_record:.1f} s")
     return (f"mini-engine, {describe_device(settings.torch_device)}, {settings.torch_dtype}, "
             f"attention: {engine.attention_backend.name}, merged jobs: {'off' if engine.merged_layer is None else 'on'}, "
-            f"decode graph: {recorded}"), engine
+            f"decode graph: {recorded}, "
+            f"prepare ahead: {'on' if engine.prepare_ahead else 'off'}"), engine
 
 
 def run_mini_engine(engine, prompts, num_new_tokens):

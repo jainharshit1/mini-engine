@@ -177,14 +177,10 @@ class Scheduler:
             num_tokens_to_run_of_req[req.request_id] = num_first_chunk
             budget -= num_first_chunk
 
-    def cache_full_blocks(self, rows_that_filled_a_block):
-        """Prefix caching, after a step: register the blocks that became full in this step (only rows that
-        crossed a block boundary: about 1 in block_size per decode step), so later requests can reuse them."""
-        block_size = self.cache.block_size
-        for row in rows_that_filled_a_block:
-            req = self.running[self.batch.req_ids[row]]
-            num_full_blocks = int(self.batch.num_tokens_cached_of_req[row]) // block_size
-            self.cache.cache_full_blocks(req.request_id, req.update_block_hashes(block_size), num_full_blocks)
+    def cache_full_blocks(self, request, num_full_blocks):
+        """Prefix caching: register the request's first num_full_blocks blocks, so later requests can reuse them.
+        Called when a block became full (about 1 in block_size decode steps) and all its tokens are known."""
+        self.cache.cache_full_blocks(request.request_id, request.update_block_hashes(self.cache.block_size), num_full_blocks)
 
     # ---------------------------------------------------------------- leaving
 
@@ -198,6 +194,20 @@ class Scheduler:
         del self.requests[request_id]
         return req
 
+    def release_request(self, request_id):
+        """The request's last token is being computed by a step that is still running (its max_tokens is reached):
+        give back its blocks and its table row now, so the next step can be planned without it. It stays in
+        self.requests until that token is read. The row becomes a hole; the caller runs batch.condense().
+        Reusing the blocks right away is safe: the GPU runs steps in order, so a new owner writes later."""
+        self.running.pop(request_id)
+        self.cache.free_blocks(request_id)
+        self.batch.remove(request_id)
+
+    def finish_released_request(self, request_id, reason):
+        """The last token of a released request was read."""
+        req = self.requests.pop(request_id)
+        req.status, req.finish_reason = RequestStatus.FINISHED, reason
+
     def abort_request(self, request_id):
         """The caller (later: the server) says this user left. Call between steps."""
         req = self.requests.get(request_id)
@@ -207,6 +217,8 @@ class Scheduler:
             self.waiting.remove(req)
             del self.requests[request_id]
             req.status, req.finish_reason = RequestStatus.FINISHED, "abort"
+        elif request_id not in self.running:         # released: only its last token is missing, and nobody wants it
+            self.finish_released_request(request_id, "abort")
         else:
             self.finish_request(request_id, "abort")
             self.batch.condense()                    # fill the hole right away

@@ -33,6 +33,7 @@ class Settings:
     attention_backend: str                   # "auto" | "torch" | "flashinfer": which attention code runs
     decode_graph: str                        # "auto" | "on" | "off": record the decode step at startup, then replay it
     merge_gpu_jobs: str                      # "auto" | "on" | "off": join a layer's small operations (torch.compile)
+    prepare_ahead: str                       # "auto" | "on" | "off": launch the next decode step before reading this one
     max_num_seqs: int                        # most requests running at once (rows of the InputBatch)
     max_num_batched_tokens: int              # token budget of one step
     max_len_cache: int                       # most K/V positions one request may use (prompt + output - 1)
@@ -132,6 +133,7 @@ PARSER_OF_KEY = {
     "ATTENTION_BACKEND": ("attention_backend", _one_of(ATTENTION_BACKEND_NAMES)),
     "DECODE_GRAPH": ("decode_graph", _one_of(AUTO_ON_OFF)),
     "MERGE_GPU_JOBS": ("merge_gpu_jobs", _one_of(AUTO_ON_OFF)),
+    "PREPARE_AHEAD": ("prepare_ahead", _one_of(AUTO_ON_OFF)),
     "MAX_NUM_SEQS": ("max_num_seqs", _positive_int),
     "MAX_NUM_BATCHED_TOKENS": ("max_num_batched_tokens", _positive_int),
     "MAX_LEN_CACHE": ("max_len_cache", _positive_int),
