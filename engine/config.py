@@ -17,9 +17,11 @@ CONFIG_FILE_VARIABLE = "MINI_ENGINE_CONFIG_FILE"     # environment variable nami
 KEY_PREFIX = "MINI_ENGINE_"
 AUTO = "auto"
 NONE = "none"
+OFF = "off"
 MAX_PORT = 65535
 DEVICE_NAMES = (AUTO, "cpu", "cuda")
 ATTENTION_BACKEND_NAMES = (AUTO, "torch", "flashinfer")   # see engine/attention_backends.py
+DECODE_GRAPH_NAMES = (AUTO, "on", OFF)                       # see engine/decode_graph.py
 TORCH_DTYPE_OF_NAME = {"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch.float16}
 
 
@@ -29,6 +31,7 @@ class Settings:
     device: str                              # "auto" | "cpu" | "cuda": where weights, KV cache and the math live
     dtype: str                               # "auto" | "float32" | "bfloat16" | "float16": weights and KV cache
     attention_backend: str                   # "auto" | "torch" | "flashinfer": which attention code runs
+    decode_graph: str                        # "auto" | "on" | "off": record the decode step at startup, then replay it
     max_num_seqs: int                        # most requests running at once (rows of the InputBatch)
     max_num_batched_tokens: int              # token budget of one step
     max_len_cache: int                       # most K/V positions one request may use (prompt + output - 1)
@@ -126,6 +129,7 @@ PARSER_OF_KEY = {
     "DEVICE": ("device", _one_of(DEVICE_NAMES)),
     "DTYPE": ("dtype", _one_of((AUTO, *TORCH_DTYPE_OF_NAME))),
     "ATTENTION_BACKEND": ("attention_backend", _one_of(ATTENTION_BACKEND_NAMES)),
+    "DECODE_GRAPH": ("decode_graph", _one_of(DECODE_GRAPH_NAMES)),
     "MAX_NUM_SEQS": ("max_num_seqs", _positive_int),
     "MAX_NUM_BATCHED_TOKENS": ("max_num_batched_tokens", _positive_int),
     "MAX_LEN_CACHE": ("max_len_cache", _positive_int),

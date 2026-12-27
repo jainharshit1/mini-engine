@@ -8,6 +8,7 @@ MINI_ENGINE_MODEL_DIR=Qwen3-0.6B
 MINI_ENGINE_DTYPE=bfloat16
 MINI_ENGINE_DEVICE=cpu
 MINI_ENGINE_ATTENTION_BACKEND=torch
+MINI_ENGINE_DECODE_GRAPH=off
 MINI_ENGINE_MAX_NUM_SEQS=4          # an inline comment
 MINI_ENGINE_MAX_NUM_BATCHED_TOKENS=128
 MINI_ENGINE_MAX_WAITING=10
@@ -35,6 +36,7 @@ def test_reads_every_setting(tmp_path):
     assert s.model_dir == ROOT / "Qwen3-0.6B"                       # relative -> inside the project folder
     assert (s.dtype, s.torch_dtype) == ("bfloat16", torch.bfloat16)
     assert (s.device, s.torch_device, s.attention_backend) == ("cpu", torch.device("cpu"), "torch")
+    assert s.decode_graph == "off"
     assert (s.max_num_seqs, s.max_num_batched_tokens, s.max_waiting, s.max_len_cache) == (4, 128, 10, 512)
     assert (s.block_size, s.num_blocks, s.admission_reserve_blocks, s.num_threads) == (32, None, 2, None)
     assert s.enable_prefix_caching is False
@@ -55,6 +57,7 @@ def test_environment_variable_wins_over_the_file(tmp_path):
     ("MINI_ENGINE_API_KEYS_FILE=none", "MINI_ENGINE_API_KEYS_FILE=missing.env"),
     ("MINI_ENGINE_DEVICE=cpu", "MINI_ENGINE_DEVICE=gpu"),               # the name is cuda
     ("MINI_ENGINE_ATTENTION_BACKEND=torch", "MINI_ENGINE_ATTENTION_BACKEND=fast"),
+    ("MINI_ENGINE_DECODE_GRAPH=off", "MINI_ENGINE_DECODE_GRAPH=maybe"),
     ("MINI_ENGINE_BLOCK_SIZE=32", "MINI_ENGINE_BLOCKSIZE=32"),          # misspelled key
     ("MINI_ENGINE_BLOCK_SIZE=32", ""),                                    # missing key
     ("MINI_ENGINE_BLOCK_SIZE=32", "MINI_ENGINE_BLOCK_SIZE 32"),          # no '='

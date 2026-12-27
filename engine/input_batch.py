@@ -29,6 +29,11 @@ class StepInput:
                  ("step_inp_tok_ids", "position_of_token", "cache_slot_of_token", "last_token_index_of_req")}
         return dataclasses.replace(self, **moved)
 
+    @property
+    def len_last_block_of_req(self):
+        """[R] positions used in each request's last block, 1 .. block_size."""
+        return self.num_positions_of_req - (self.num_blocks_of_req - 1) * self.block_size
+
     @cached_property
     def cache_slots_of_req(self):
         """[R] CPU tensors: pool rows of each request's positions 0 .. end-1. Only the torch attention backend

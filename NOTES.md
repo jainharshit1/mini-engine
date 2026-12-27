@@ -193,10 +193,14 @@ These two parts are first versions. Come back to both.
 
 ### 5a. FlashInfer attention backend (`engine/attention_backends.py`, architecture_docs/gpu.md)
 
-**Status.** Written on Dec 26, tested only without a GPU (a slow Python stand-in for FlashInfer and
-PyTorch's fake CUDA tensors). Never run on a real GPU.
+**Status.** Runs on the RTX A5000 since Dec 26 (FlashInfer 0.6.10). Decode was 15% (1 request) to 41% (64) of vLLM's
+speed: 17 of each step's 18 ms went into launching jobs from Python. Since Dec 27 pure decode steps are recorded and
+replayed (`engine/decode_graph.py`); written without a GPU, so its real tests and its speed are still to be checked.
 
-- [ ] Run `tests/test_attention_backends.py` on a GPU: nothing may be skipped.
+- [ ] Run `tests/test_attention_backends.py` and `tests/test_decode_graph.py` on a GPU: nothing may be skipped.
+- [ ] Measure decode with and without `MINI_ENGINE_DECODE_GRAPH` and record both in `results.md`.
+- [ ] Merge small jobs (RMSNorm, RoPE, MLP) into fewer kernels.
+- [ ] Steps that mix prefill and decode are not recorded: with real traffic, measure how many there are.
 - [ ] Compare answers with the `torch` backend; on a T4 also check that FP16 does not overflow.
 - [ ] Benchmark `flashinfer` against `torch` and record both in `results.md`.
 - [ ] Measure what `plan_step()` costs per step (CPU work, repeated every step).

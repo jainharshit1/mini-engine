@@ -45,8 +45,9 @@ def run_batch(prompts, weights, cfg, max_new_tokens):
     outputs = [[] for _ in prompts]
     yield_times = []                                    # one timestamp per generated token
 
+    stream = greedy_stream_batch(prompts, weights, cfg, cache, max_new_tokens, eos_ids=())   # starts the engine
     start = time.perf_counter()
-    for req_index, token_id in greedy_stream_batch(prompts, weights, cfg, cache, max_new_tokens, eos_ids=()):
+    for req_index, token_id in stream:
         yield_times.append(time.perf_counter())
         outputs[req_index].append(token_id)
 

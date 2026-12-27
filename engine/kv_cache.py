@@ -15,11 +15,13 @@ def hash_block(parent_hash, token_ids):
 
 
 class BlockPool:
-    """k, v: [num_layers, num_blocks * block_size, kv_heads, head_dim]
+    """k, v: [num_layers, (num_blocks + 1) * block_size, kv_heads, head_dim]
     One row per cached token position. Rows block*block_size .. block*block_size + block_size-1 form a block.
     A request's positions live in the blocks listed in its block table (the same table for every layer):
         position p -> block block_table[p // block_size], offset p % block_size
                    -> pool row  block_table[p // block_size] * block_size + p % block_size
+    The + 1 is the padding block (ID num_blocks): it is never given to a request. Dummy rows of a recorded decode
+    step (engine/decode_graph.py) read and write it, so they cannot touch anyone's K/V.
     Blocks are given on demand (the scheduler asks before every step).
 
     Prefix caching: every full block gets a hash (hash_block). block_id_of_hash finds a cached block,
@@ -50,7 +52,8 @@ class BlockPool:
         self.max_len_cache = max_len_cache                     # most K/V positions one request may use
         self.max_blocks_per_req = math.ceil(max_len_cache / block_size)
         self.enable_prefix_caching = enable_prefix_caching
-        shape = (cfg["num_hidden_layers"], num_blocks * block_size, cfg["num_key_value_heads"], cfg["head_dim"])
+        self.padding_block_id = num_blocks                     # one extra block that belongs to nobody
+        shape = (cfg["num_hidden_layers"], (num_blocks + 1) * block_size, cfg["num_key_value_heads"], cfg["head_dim"])
         self.k = torch.zeros(shape, dtype=dtype, device=device)
         self.v = torch.zeros(shape, dtype=dtype, device=device)
         self.device = self.k.device
@@ -74,9 +77,9 @@ class BlockPool:
         return cls(cfg, num_blocks, max_len_cache, block_size, dtype, enable_prefix_caching, device)
 
     def paged_k_v(self, layer):
-        """One layer's K and V seen as blocks: [num_blocks, block_size, kv_heads, head_dim] each.
+        """One layer's K and V seen as blocks: [num_blocks + 1, block_size, kv_heads, head_dim] each.
         The same memory as k[layer], v[layer] (a view, no copy): the layout paged attention kernels read."""
-        shape = (self.num_blocks, self.block_size, *self.k.shape[2:])
+        shape = (self.num_blocks + 1, self.block_size, *self.k.shape[2:])
         return self.k[layer].view(shape), self.v[layer].view(shape)
 
     # ---------------------------------------------------------------- counting

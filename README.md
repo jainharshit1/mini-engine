@@ -105,10 +105,10 @@ is plain HTTP, so on a network you do not trust, put something with HTTPS in fro
 Linux with an NVIDIA GPU. The code is the same; `config.env` picks the GPU by itself (`auto`).
 
 ```
-pip install -e ".[dev,gpu]"
+pip install -e ".[dev,gpu]"                              # driver with CUDA 13; for CUDA 12 see gpu.md below
 flashinfer download-kernels --mode minimal
-python -m pytest -q tests/test_attention_backends.py     # nothing should be skipped
-python scripts/bench_batch.py --save
+python -m pytest -q tests/test_attention_backends.py tests/test_decode_graph.py     # nothing should be skipped
+python scripts/bench_engine.py mini
 ```
 
 Details: [architecture_docs/gpu.md](architecture_docs/gpu.md).
@@ -120,6 +120,7 @@ Everything is in [`config.env`](config.env), with a comment on each line. The on
 | Setting | Default | Meaning |
 |---|---|---|
 | `MINI_ENGINE_DEVICE` | `auto` | `cpu` or `cuda` |
+| `MINI_ENGINE_DECODE_GRAPH` | `auto` | on a GPU: record the decode step at startup, much less waiting for Python |
 | `MINI_ENGINE_MAX_NUM_SEQS` | 8 | requests running at once |
 | `MINI_ENGINE_MAX_LEN_CACHE` | 1024 | longest prompt + answer, in tokens |
 | `MINI_ENGINE_MAX_NUM_BATCHED_TOKENS` | 256 | most tokens in one step |

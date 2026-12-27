@@ -137,7 +137,7 @@ def test_one_kernel_launch_per_layer(fake_flashinfer):
 def test_paged_view_is_the_same_memory():
     cache = BlockPool(CFG, num_blocks=4, max_len_cache=32, block_size=8)
     k_blocks, v_blocks = cache.paged_k_v(1)
-    assert k_blocks.shape == (4, 8, CFG["num_key_value_heads"], CFG["head_dim"])
+    assert k_blocks.shape == (4 + 1, 8, CFG["num_key_value_heads"], CFG["head_dim"])       # + the padding block
     cache.k[1, 2 * 8 + 5] = 7.0                                        # block 2, offset 5
     assert bool((k_blocks[2, 5] == 7.0).all()) and k_blocks.data_ptr() == cache.k[1].data_ptr()
 
@@ -208,15 +208,16 @@ def test_gpu_logits_match_cpu():
 @pytest.mark.parametrize("num_new_tokens", [(20, 3, 9), (1, 1, 1), (4, 1, 9)])
 def test_real_flashinfer_matches_torch_backend(num_new_tokens):
     """The same queries and the same cache through both backends: prefill, decode and mixed steps."""
+    cfg = {**CFG, "head_dim": 128}      # Qwen3 size: FlashInfer ships this kernel ready-made
     dtype = torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
-    cache = BlockPool(CFG, num_blocks=9, max_len_cache=40, block_size=16, dtype=dtype, device="cuda")
+    cache = BlockPool(cfg, num_blocks=9, max_len_cache=40, block_size=16, dtype=dtype, device="cuda")
     cache.k.normal_(), cache.v.normal_()
     batch = InputBatch(max_reqs=3, max_len_inp=40, max_blocks_per_req=3, block_size=16)
     for i, (prompt, blocks, n) in enumerate(zip(PROMPTS, [[7, 2], [5], [0]], num_new_tokens)):
         batch.add(i, prompt, blocks, SamplingParams(temperature=0, max_tokens=4), num_tokens_cached=len(prompt) - n)
     step = batch.prepare().to("cuda")
-    q_all = torch.randn(sum(num_new_tokens), CFG["num_attention_heads"], CFG["head_dim"], dtype=dtype, device="cuda")
-    backends = [TorchAttentionBackend(CFG, cache), FlashInferAttentionBackend(CFG, cache)]
+    q_all = torch.randn(sum(num_new_tokens), cfg["num_attention_heads"], cfg["head_dim"], dtype=dtype, device="cuda")
+    backends = [TorchAttentionBackend(cfg, cache), FlashInferAttentionBackend(cfg, cache)]
     for is_last_layer in (False, True):
         q = q_all[step.last_token_index_of_req] if is_last_layer else q_all
         expected, actual = [], []

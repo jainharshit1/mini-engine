@@ -86,9 +86,8 @@ class FlashInferAttentionBackend:
             block_ids                [7, 2, 5]   all block tables one after another
             first_block_index_of_req [0, 2, 3]   request r owns block_ids[first[r] : first[r+1]]
             len_last_block_of_req    [2, 3]      positions used in each request's last block"""
-        first_block_index_of_req = _running_total_from_zero(step.num_blocks_of_req)                    # [R+1]
-        len_last_block_of_req = (step.num_positions_of_req
-                                 - (step.num_blocks_of_req - 1) * step.block_size).to(torch.int32)     # [R] 1..block_size
+        first_block_index_of_req = running_total_from_zero(step.num_blocks_of_req)                    # [R+1]
+        len_last_block_of_req = step.len_last_block_of_req.to(torch.int32)                             # [R] 1..block_size
         block_ids = step.block_ids.to(self.cache.device, torch.int32)                                  # [P]
 
         # the last layer has 1 query per request in every step; the other layers only when nobody prefills
@@ -96,7 +95,7 @@ class FlashInferAttentionBackend:
                                 last_page_len=len_last_block_of_req, head_dim=self.head_dim, **self.kernel_sizes)
         self.every_req_has_one_query = all(n == 1 for n in step.num_new_tokens_of_req)
         if not self.every_req_has_one_query:
-            first_query_index_of_req = _running_total_from_zero(torch.tensor(step.num_new_tokens_of_req))   # [R+1]
+            first_query_index_of_req = running_total_from_zero(torch.tensor(step.num_new_tokens_of_req))   # [R+1]
             self.prefill_kernel.plan(qo_indptr=first_query_index_of_req, paged_kv_indptr=first_block_index_of_req,
                                      paged_kv_indices=block_ids, paged_kv_last_page_len=len_last_block_of_req,
                                      head_dim_qk=self.head_dim, causal=True, **self.kernel_sizes)
@@ -107,7 +106,40 @@ class FlashInferAttentionBackend:
         return kernel.run(q, cache.paged_k_v(layer))                   # one launch: [Q, H, D] -> [Q, H, D]
 
 
-def _running_total_from_zero(counts):
+class FlashInferRecordedDecode:
+    """FlashInfer's decode kernel for a recorded decode step of num_rows requests (engine/decode_graph.py).
+    In its recording mode the kernel launch depends only on num_rows, and the kernel reads every length and block
+    ID from fixed tensors on the GPU. plan() refills those before each replay; it runs on the CPU and is never
+    part of the recording. run() is called only while recording."""
+    name = "flashinfer"
+
+    def __init__(self, cfg, cache, num_rows, workspace):
+        import flashinfer
+        self.sizes = dict(num_qo_heads=cfg["num_attention_heads"], num_kv_heads=cfg["num_key_value_heads"],
+                          head_dim=cfg["head_dim"], page_size=cache.block_size, q_data_type=cache.k.dtype,
+                          kv_data_type=cache.k.dtype)
+        fixed_tensor = lambda length: torch.zeros(length, dtype=torch.int32, device=cache.device)
+        self.kernel = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+            workspace, kv_layout="NHD", use_cuda_graph=True, paged_kv_indptr_buffer=fixed_tensor(num_rows + 1),
+            paged_kv_indices_buffer=fixed_tensor(num_rows * cache.max_blocks_per_req),
+            paged_kv_last_page_len_buffer=fixed_tensor(num_rows))
+        self.launch_info = None                                        # what the recording was made with
+
+    def plan(self, buffers):
+        self.kernel.plan(indptr=buffers.first_block_index_of_req, indices=buffers.block_ids,
+                         last_page_len=buffers.len_last_block_of_req, **self.sizes)
+        launch_info = list(getattr(self.kernel, "_plan_info", None) or [])     # sizes and offsets inside the recording
+        if self.launch_info is None:
+            self.launch_info = launch_info
+        if launch_info != self.launch_info:                            # a replay would then compute something wrong
+            raise RuntimeError(f"FlashInfer planned another launch ({launch_info}) than the recorded one "
+                               f"({self.launch_info}); run with MINI_ENGINE_DECODE_GRAPH=off")
+
+    def run(self, q, layer, cache, is_last_layer):
+        return self.kernel.run(q, cache.paged_k_v(layer))              # 1 query per request in every layer
+
+
+def running_total_from_zero(counts):
     """[3, 1, 2] -> [0, 3, 4, 6] (int32): where each request's part starts, and the end of the last one."""
     return torch.cat([torch.zeros(1, dtype=torch.long), counts.cumsum(0)]).to(torch.int32)
 

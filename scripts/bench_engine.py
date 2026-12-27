@@ -59,8 +59,11 @@ def load_mini_engine(settings, max_num_seqs):
     engine = LLMEngine(load_weights(), load_config(), max_num_seqs=max_num_seqs, max_waiting=max_num_seqs,
                        max_num_batched_tokens=MAX_NUM_BATCHED_TOKENS,
                        max_len_cache=MAX_PROMPT_TOKENS + NUM_NEW_TOKENS, enable_prefix_caching=False)
+    decode_graphs = engine.decode_graphs
+    recorded = "off" if decode_graphs is None else (f"{len(decode_graphs.sizes)} sizes, recorded in "
+                                                    f"{decode_graphs.seconds_to_record:.1f} s")
     return (f"mini-engine, {describe_device(settings.torch_device)}, {settings.torch_dtype}, "
-            f"attention: {engine.attention_backend.name}"), engine
+            f"attention: {engine.attention_backend.name}, decode graph: {recorded}"), engine
 
 
 def run_mini_engine(engine, prompts, num_new_tokens):

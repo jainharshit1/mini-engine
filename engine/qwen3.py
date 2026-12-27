@@ -266,6 +266,13 @@ def forward_batch(step, weights, cfg, cache, attention_backend=None):
         assert end <= cache.max_len_cache, f"request needs {end} positions, max_len_cache is {cache.max_len_cache}"
 
     attention_backend.plan_step(step)                                          # once: every layer has the same layout
+    return compute_logits(step, weights, cfg, cache, attention_backend)
+
+
+def compute_logits(step, weights, cfg, cache, attention_backend):
+    """The model itself: only work for the device, no decision and no copy from the CPU, so that a decode step can
+    be recorded (engine/decode_graph.py). step: a StepInput on the device, or DecodeInputBuffers.
+    The attention is already planned. Returns logits [R, vocab]."""
     x = embed(step.step_inp_tok_ids, weights)                                  # [N, hidden]
     cos = weights["rope.cos_table"][step.position_of_token]                   # [N, head_dim]
     sin = weights["rope.sin_table"][step.position_of_token]
@@ -293,18 +300,25 @@ def generate_stream(prompts, params, weights, cfg, cache, eos_ids=()):
     prompts: list of token-ID lists.
     params: one SamplingParams for every prompt, or a list with one per prompt.
     A thin wrapper around LLMEngine: every prompt is added at the start, with a token budget
-    big enough to admit them all in the first step (continuous batching is in LLMEngine.step)."""
+    big enough to admit them all in the first step (continuous batching is in LLMEngine.step).
+    The engine is made in this call, the first token is computed at the first next(): so whoever times the
+    tokens does not count the engine's startup."""
     from engine.llm_engine import LLMEngine            # here, not at the top: llm_engine imports this file
     params_of_req = list(params) if isinstance(params, (list, tuple)) else [params] * len(prompts)
     if len(params_of_req) != len(prompts):
         raise ValueError(f"{len(prompts)} prompts but {len(params_of_req)} SamplingParams")
     if not prompts:
-        return
+        return iter(())
     engine = LLMEngine(weights, cfg, eos_token_ids=eos_ids, max_num_seqs=len(prompts),
                        max_num_batched_tokens=sum(len(p) for p in prompts),
                        max_waiting=len(prompts), cache=cache)
     for i, (prompt, request_params) in enumerate(zip(prompts, params_of_req)):
         engine.add_request(i, prompt, request_params)
+    return _stream_all_tokens(engine)
+
+
+def _stream_all_tokens(engine):
+    """Step the engine until every request is finished, yielding (request_id, token_id)."""
     try:
         while engine.has_unfinished_requests():
             for output in engine.step():
@@ -317,7 +331,7 @@ def generate_stream(prompts, params, weights, cfg, cache, eos_ids=()):
 def greedy_stream_batch(prompts, weights, cfg, cache, max_new_tokens, eos_ids=()):
     """Greedy decoding for every prompt (temperature 0): generate_stream with fixed settings."""
     params = SamplingParams(temperature=0.0, max_tokens=max_new_tokens)
-    yield from generate_stream(prompts, params, weights, cfg, cache, eos_ids)
+    return generate_stream(prompts, params, weights, cfg, cache, eos_ids)
 
 
 def generate_cached(prompts, weights, cfg, cache, max_new_tokens, eos_ids=()):

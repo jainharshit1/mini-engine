@@ -1,16 +1,24 @@
 # Running on a GPU: device support and attention backends
 
-Code: `engine/config.py` (`torch_device`, `torch_dtype`), `engine/attention_backends.py`,
+Code: `engine/config.py` (`torch_device`, `torch_dtype`), `engine/attention_backends.py`, `engine/decode_graph.py`,
 `StepInput.to(device)` in `engine/input_batch.py`.
-Tests: `tests/test_attention_backends.py`.
+Tests: `tests/test_attention_backends.py`, `tests/test_decode_graph.py`.
 
 The same code runs on a laptop CPU and on any NVIDIA GPU. Only settings change.
 
 ## Status
 
-Checked without a GPU: the FlashInfer plan against a slow Python stand-in that follows FlashInfer 0.7.8's
-documented rules, and device placement with PyTorch's fake CUDA tensors. **Not run on a real GPU yet**:
-run the tests below on one first (three FlashInfer tests and one GPU test are skipped without it).
+Runs on an RTX A5000 (Dec 26, 2026) with PyTorch 2.11.0+cu128 and FlashInfer 0.6.10. First comparison with vLLM
+0.26.0, **before** recorded decode steps (ShareGPT prompts, BF16, 256 new tokens, `scripts/bench_engine.py`):
+
+| Requests | mini-engine decode tok/s | vLLM decode tok/s | We reach |
+|---|---|---|---|
+| 1 | 56 | 366 | 15% |
+| 8 | 423 | 2,282 | 19% |
+| 32 | 1,713 | 5,815 | 29% |
+| 64 | 3,257 | 7,975 | 41% |
+
+Recorded decode steps (below) were written after this and are **not measured on a GPU yet**.
 
 ## Settings
 
@@ -19,6 +27,7 @@ run the tests below on one first (three FlashInfer tests and one GPU test are sk
 | `MINI_ENGINE_DEVICE` | `auto`, `cpu`, `cuda` | the GPU if torch can use one, else the CPU |
 | `MINI_ENGINE_DTYPE` | `auto`, `float32`, `bfloat16`, `float16` | CPU: `float32`. GPU: `bfloat16` if the hardware has it, else `float16` |
 | `MINI_ENGINE_ATTENTION_BACKEND` | `auto`, `torch`, `flashinfer` | `flashinfer` on a GPU if installed, else `torch` (with a warning on a GPU) |
+| `MINI_ENGINE_DECODE_GRAPH` | `auto`, `on`, `off` | on with the `flashinfer` attention, else off |
 
 | Machine | device | dtype | attention |
 |---|---|---|---|
@@ -41,7 +50,7 @@ One step ($R$ requests, $N$ new tokens, $P$ blocks in use by them):
 | 1 | CPU | `schedule()`, `prepare()` | |
 | 2 | CPU -> GPU | token IDs, positions, cache slots, last-token indices | $[N], [N], [N], [R]$ |
 | 3 | CPU -> GPU | `plan_step()`: block tables | $[P]$ |
-| 4 | GPU | `forward_batch` | logits $[R, 151936]$ |
+| 4 | GPU | `forward_batch`, or the replay of a recorded decode step | logits $[R, 151936]$ |
 | 5 | GPU | `sample` | next IDs $[R]$ |
 | 6 | GPU -> CPU | next IDs (the CPU waits here for the GPU) | $[R]$ |
 | 7 | CPU | `append_tokens`, finish check | |
@@ -89,13 +98,74 @@ The causal mask is lined up at the end: with `end` positions and $n$ queries, qu
 $0 \ldots \text{end} - n + i$. That is exactly our prompt chunk after $c$ cached tokens, so chunked prefill
 and prefix-cache hits need nothing special.
 
+## Recorded decode steps (`engine/decode_graph.py`)
+
+**Why.** One decode step is about 1,500 small GPU jobs. Python launched them one by one, and that set the pace:
+
+| Requests | Step | Launching | Waiting for the GPU | Everything else |
+|---|---|---|---|---|
+| 1 | 18.19 ms | 17.28 | 0.44 | 0.47 |
+| 64 | 18.66 ms | 17.49 | 0.48 | 0.69 |
+
+**What.** A CUDA graph keeps the finished list of jobs. At startup the decode step is recorded once per size; after
+that a step is: copy the inputs in, plan the attention (CPU), one replay. The GPU's own work stays the same; only the
+gaps between jobs go away.
+
+A recorded job names fixed addresses and a fixed number of rows. Two consequences:
+
+**1. Fixed input tensors** (`DecodeInputBuffers`), one set per recorded size $S$. $R$ rows are real, $S - R$ are dummies:
+
+| Tensor | Shape | Dummy rows |
+|---|---|---|
+| `step_inp_tok_ids` | $[S]$ | 0 |
+| `position_of_token` | $[S]$ | 0 |
+| `cache_slot_of_token` | $[S]$ | first row of the padding block |
+| `first_block_index_of_req` | $[S+1]$ | 1 block each |
+| `block_ids` | $[P + S - R]$, room for $S \cdot$ `max_blocks_per_req` | the padding block |
+| `len_last_block_of_req` | $[S]$ | 1 |
+
+The **padding block** is one extra block of the pool (`BlockPool.padding_block_id`) that is never given to a request.
+Dummy rows still write K and V somewhere; without it they would overwrite a user's cache.
+
+**2. A few sizes**, 1, 2, 4, then every multiple of 8 up to `MINI_ENGINE_MAX_NUM_SEQS`. $R$ requests use the smallest
+$S \ge R$; the output is `logits` $[S, 151936]$ and the first $R$ rows are kept. With 5 requests: size 8, 3 dummies.
+
+| Step | How it runs |
+|---|---|
+| every request has exactly 1 new token | replay |
+| somebody prefills (alone or mixed with decodes) | `forward_batch`, job by job |
+
+FlashInfer's `plan()` cannot be recorded, so it runs before every replay and refills the kernel's fixed tensors. In
+its recording mode the launch size depends only on $S$; `FlashInferRecordedDecode` checks that at every step.
+
+Recordings live in memory only and are made again at every start. The space for results passed between jobs is
+shared by all sizes, because only one recording runs at a time.
+
 ## Install and run (Linux, Python 3.11+)
+
+**Which versions?** `nvidia-smi` shows the newest CUDA version the driver supports. PyTorch's and FlashInfer's newest
+versions need CUDA 13. With a CUDA 12 driver (tested: 550, "CUDA Version: 12.4") use this instead of the block below:
+
+```bash
+pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
+pip install flashinfer-python==0.6.10
+pip install flashinfer-jit-cache==0.6.10 --index-url https://flashinfer.ai/whl/cu128   # ready-made kernels
+pip install -e ".[dev]"                                                                # not [gpu]: it is not pinned
+```
+
+With a CUDA 13 driver:
+
 
 ```bash
 pip install -e ".[dev,gpu]"
 flashinfer download-kernels --mode minimal     # ready-made kernels for this GPU; without it they are compiled on first use
+```
+
+Then, for both:
+
+```bash
 hf download Qwen/Qwen3-0.6B --local-dir Qwen3-0.6B
-python -m pytest -q tests/test_attention_backends.py    # nothing should be skipped
+python -m pytest -q tests/test_attention_backends.py tests/test_decode_graph.py    # nothing should be skipped
 python scripts/generate.py
 python scripts/bench_batch.py --save
 ```
@@ -120,5 +190,5 @@ MINI_ENGINE_ATTENTION_BACKEND=torch python scripts/bench_batch.py --save
 ## Not done yet
 
 - our own paged attention kernel in Triton, as a third backend
-- CUDA graphs
-- fused RMSNorm / MLP kernels
+- fused RMSNorm / RoPE / MLP kernels (fewer and cheaper jobs)
+- faster steps that mix prefill and decode (they are not recorded)

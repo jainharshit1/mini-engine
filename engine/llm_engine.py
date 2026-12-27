@@ -4,6 +4,7 @@ import dataclasses
 import torch
 from engine.attention_backends import make_attention_backend
 from engine.config import load_settings
+from engine.decode_graph import make_decode_graphs
 from engine.input_batch import InputBatch
 from engine.kv_cache import BlockPool
 from engine.request import Request, RequestOutput
@@ -19,7 +20,7 @@ class LLMEngine:
     def __init__(self, weights, cfg, eos_token_ids=(), max_num_seqs=None, max_num_batched_tokens=None,
                  max_len_cache=None, num_blocks=None, block_size=None, max_waiting=None,
                  admission_reserve_blocks=None, enable_prefix_caching=None, cache=None, settings=None,
-                 attention_backend=None):
+                 attention_backend=None, decode_graph=None):
         """Startup: everything here is fixed for the life of the engine.
         Every size argument left as None comes from settings (default: config.env, see engine/config.py);
         an argument passed here wins.
@@ -29,6 +30,7 @@ class LLMEngine:
         admission_reserve_blocks: free blocks kept back when admitting a new request while others run
             (None = max_num_seqs: one block for every running request, the most one decode step can need).
         attention_backend: "auto" | "torch" | "flashinfer" (None = MINI_ENGINE_ATTENTION_BACKEND).
+        decode_graph: "auto" | "on" | "off" (None = MINI_ENGINE_DECODE_GRAPH): record the decode step now, replay it later.
         The engine runs where the weights are: the KV cache is made on the same device.
         cache: an existing BlockPool to use (its sizes then win); None = make one."""
         settings = load_settings() if settings is None else settings
@@ -71,6 +73,8 @@ class LLMEngine:
         reserve = max_num_seqs if admission_reserve_blocks is None else admission_reserve_blocks
         self.scheduler = Scheduler(cache, self.batch, max_num_seqs, max_num_batched_tokens, max_waiting, reserve)
         self.eos = torch.tensor(sorted(eos_token_ids) or [-1], dtype=torch.long)   # -1 is never a real token
+        self.decode_graphs = make_decode_graphs(pick(decode_graph, settings.decode_graph), weights, cfg, cache,
+                                                self.attention_backend, max_num_seqs)      # None = not used
         self.last_num_tokens_to_run_of_req = {}  # the most recent step's plan (for tests and stats)
         self.last_num_scheduled_tokens = 0       # tokens in the most recent step
 
@@ -121,7 +125,10 @@ class LLMEngine:
 
         # 2. the model. The table and all decisions stay on the CPU; forward_batch and sample run on self.device
         step_input = self.batch.prepare()
-        logits = forward_batch(step_input, self.weights, self.cfg, self.cache, self.attention_backend)   # [R, vocab]
+        if self.decode_graphs is not None and self.decode_graphs.can_run(step_input):
+            logits = self.decode_graphs.run(step_input)                                # [R, vocab] one launch
+        else:
+            logits = forward_batch(step_input, self.weights, self.cfg, self.cache, self.attention_backend)   # [R, vocab]
         samples_token_of_req = step_input.samples_token_of_req                          # [R] False = mid-prompt chunk
         samples_list = samples_token_of_req.tolist()
         # a mid-prompt chunk's draw is thrown away: give it no generator, so a seeded request's random

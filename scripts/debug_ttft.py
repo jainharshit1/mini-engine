@@ -77,9 +77,9 @@ for run in range(1, NUM_RUNS + 1):
 
 for run in range(1, NUM_RUNS + 1):
     cache = BlockPool.for_requests(cfg, num_requests=1, max_len_cache=len(prompt) + NEW_TOKENS_STREAM_RUN)
-    start = now()
     stream = generate_stream([prompt], SamplingParams(temperature=0, max_tokens=NEW_TOKENS_STREAM_RUN),
                              weights, cfg, cache, eos)
+    start = now()
     next(stream)
     print(f"full TTFT (generate_stream), run {run}: {ms(now() - start)}")
     stream.close()
