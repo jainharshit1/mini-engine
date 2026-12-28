@@ -206,7 +206,9 @@ replayed (`engine/decode_graph.py`): 50% (1) to 74% (64) of vLLM. Then the small
 - [ ] Merge across layers: the addition that ends a layer with the RMSNorm that starts the next one.
 - [x] Measure how many steps contain a prefill with real traffic: 12% of the steps and 30% of the time (32 users), 18% and
       35% (64).
-- [ ] Record steps with a prefill and prepare them ahead.
+- [x] Record steps with a prefill (`engine/prefill_graph.py`).
+- [ ] Measure `MINI_ENGINE_PREFILL_GRAPH` on the GPU.
+- [ ] Prepare steps with a prefill ahead.
 - [ ] Compare answers with the `torch` backend; on a T4 also check that FP16 does not overflow.
 - [ ] Benchmark `flashinfer` against `torch` and record both in `results.md`.
 - [x] Measure what planning costs per step: 0.10 ms, fine.

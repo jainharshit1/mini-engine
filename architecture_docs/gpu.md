@@ -1,9 +1,9 @@
 # Running on a GPU: device support and attention backends
 
-Code: `engine/config.py` (`torch_device`, `torch_dtype`), `engine/attention_backends.py`, `engine/decode_graph.py`,
+Code: `engine/config.py` (`torch_device`, `torch_dtype`), `engine/attention_backends.py`, `engine/decode_graph.py`, `engine/prefill_graph.py`,
 `engine/merged_layer.py`,
 `StepInput.to(device)` in `engine/input_batch.py`.
-Tests: `tests/test_attention_backends.py`, `tests/test_decode_graph.py`, `tests/test_merged_layer.py`,
+Tests: `tests/test_attention_backends.py`, `tests/test_decode_graph.py`, `tests/test_prefill_graph.py`, `tests/test_merged_layer.py`,
 `tests/test_prepare_ahead.py`.
 
 The same code runs on a laptop CPU and on any NVIDIA GPU. Only settings change.
@@ -41,7 +41,19 @@ The same with the engine in a process of its own ([server.md](server.md), `MINI_
 | 32 | 4,589 | 4,709 | 4,753 | 99% | 6.48 / 6.29 | 26.9 / 39.0 |
 | 64 | 5,950 | 6,241 | 6,014 | 104% | 9.62 / 9.69 | 33.9 / 51.2 |
 
-What is left: steps with a prefill in them, which are neither recorded nor prepared ahead: 12% of the steps but 30% of the time
+vLLM with our attention kernel (FlashInfer instead of its choice, FlashAttention), engine alone, 1 run, Dec 28:
+
+| Requests | vLLM, FlashAttention | vLLM, FlashInfer | Ours, FlashInfer |
+|---|---|---|---|
+| 1 | 366 | 333 | 342 |
+| 8 | 2,281 | 2,180 | 2,301 |
+| 32 | 5,797 | 5,848 | 6,092 |
+| 64 | 7,968 | 8,233 | 8,353 |
+
+So the kernel explains about two thirds of our lead with 64 requests, and why we are behind with 1. Its prefill of 1
+request took 6.3 ms, ours 13.4 ms.
+
+What is left: steps with a prefill in them. They are recorded now (below), **not measured yet**, and not prepared ahead. Before that: 12% of the steps but 30% of the time
 with 32 users, 18% and 35% with 64.
 
 ## Settings
@@ -52,6 +64,7 @@ with 32 users, 18% and 35% with 64.
 | `MINI_ENGINE_DTYPE` | `auto`, `float32`, `bfloat16`, `float16` | CPU: `float32`. GPU: `bfloat16` if the hardware has it, else `float16` |
 | `MINI_ENGINE_ATTENTION_BACKEND` | `auto`, `torch`, `flashinfer` | `flashinfer` on a GPU if installed, else `torch` (with a warning on a GPU) |
 | `MINI_ENGINE_DECODE_GRAPH` | `auto`, `on`, `off` | on with the `flashinfer` attention, else off |
+| `MINI_ENGINE_PREFILL_GRAPH` | `auto`, `on`, `off` | on when decode steps are recorded, else off |
 | `MINI_ENGINE_MERGE_GPU_JOBS` | `auto`, `on`, `off` | on on a GPU, else off |
 | `MINI_ENGINE_PREPARE_AHEAD` | `auto`, `on`, `off` | on when decode steps are recorded, else off |
 
@@ -159,13 +172,52 @@ $S \ge R$; the output is `logits` $[S, 151936]$ and the first $R$ rows are kept.
 | Step | How it runs |
 |---|---|
 | every request has exactly 1 new token | replay |
-| somebody prefills (alone or mixed with decodes) | `forward_batch`, job by job |
+| somebody prefills (alone or mixed with decodes) | next section |
 
 FlashInfer's `plan()` cannot be recorded, so it runs before every replay and refills the kernel's fixed tensors. In
 its recording mode the launch size depends only on $S$; `FlashInferRecordedDecode` checks that at every step.
 
 Recordings live in memory only and are made again at every start. The space for results passed between jobs is
 shared by all sizes, because only one recording runs at a time.
+
+## Recorded prefill steps (`engine/prefill_graph.py`)
+
+**Why.** In real traffic a new request joins while others decode. Such a step took 15.6 ms, a recorded decode step
+7.35 ms (64 users), because Python still launched its jobs one by one.
+
+**What.** The same trick, but here the number of new tokens $N$ changes every time. The sizes $T$ = 128, 256, 512 and 1024
+are recorded (`TOKEN_SIZES_TO_RECORD`), and $T - N$ dummy tokens fill a step up. The number of requests is fixed as well:
+$G$ = `max_num_seqs` + 1 rows.
+
+Example: 60 decoding requests and one 100-token prompt, `max_num_seqs` = 64. $N = 160$, $T = 256$, $G = 65$:
+
+| Rows | Who | Tokens each |
+|---|---|---|
+| 0 .. 59 | decoding requests | 1 |
+| 60 | the new prompt | 100 |
+| 61 .. 63 | empty | 0 |
+| 64 | the padding request | 96 dummies |
+
+| Tensor (`PrefillInputBuffers`) | Shape | Padding |
+|---|---|---|
+| `step_inp_tok_ids`, `position_of_token`, `cache_slot_of_token` | $[T]$ each | token 0, position 0, the padding block |
+| `last_token_index_of_req` | $[G]$ | empty rows: 0, result dropped |
+| `first_query_index_of_req` | $[G+1]$, always ends at $T$ | the last row owns the dummies |
+| `first_block_index_of_req`, `len_last_block_of_req` | $[G+1]$, $[G]$ | the padding request has as many positions as dummies |
+| `block_ids` | all block tables | the padding block, as often as needed |
+
+Layers 1 to 27 use FlashInfer's prefill kernel with queries $[T, 16, 128]$, the last layer the decode kernel with
+$[G, 16, 128]$: queries are still skipped for tokens nobody needs. Output: logits $[G, 151936]$, the first $R$ rows are kept.
+
+| Step | How it runs |
+|---|---|
+| only decoding | decode recording |
+| with a prefill, $N \le 1024$ | prefill recording |
+| with a prefill, $N > 1024$ | `forward_batch`, job by job: there the GPU's own work takes most of the time |
+
+Costs: a longer startup, some GPU memory, and work for dummies. In recording mode the prefill kernel also handles queries in
+larger groups, which wastes some of its work on decoding requests. If that shows, their rows could get the decode kernel.
+$T \ge G$ is needed, so sizes smaller than that are not recorded. The recordings share the space of the decode recordings.
 
 ## Merged GPU jobs (`engine/merged_layer.py`)
 
@@ -267,7 +319,7 @@ Then, for both:
 
 ```bash
 hf download Qwen/Qwen3-0.6B --local-dir Qwen3-0.6B
-python -m pytest -q tests/test_attention_backends.py tests/test_decode_graph.py tests/test_merged_layer.py tests/test_prepare_ahead.py    # nothing should be skipped
+python -m pytest -q tests/test_attention_backends.py tests/test_decode_graph.py tests/test_prefill_graph.py tests/test_merged_layer.py tests/test_prepare_ahead.py    # nothing should be skipped
 python scripts/generate.py
 python scripts/bench_batch.py --save
 ```
@@ -292,4 +344,4 @@ MINI_ENGINE_ATTENTION_BACKEND=torch python scripts/bench_batch.py --save
 ## Not done yet
 
 - our own paged attention kernel in Triton, as a third backend
-- faster steps that mix prefill and decode (they are not recorded)
+- steps with a prefill are recorded but not prepared ahead

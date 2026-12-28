@@ -5,6 +5,7 @@ import torch
 from engine.attention_backends import make_attention_backend
 from engine.config import OFF, load_settings
 from engine.decode_graph import make_decode_graphs
+from engine.prefill_graph import make_prefill_graphs
 from engine.merged_layer import make_merged_layer
 from engine.input_batch import UNKNOWN_TOKEN_ID, InputBatch
 from engine.kv_cache import BlockPool
@@ -19,7 +20,8 @@ class LLMEngine:
     def __init__(self, weights, cfg, eos_token_ids=(), max_num_seqs=None, max_num_batched_tokens=None,
                  max_len_cache=None, num_blocks=None, block_size=None, max_waiting=None,
                  admission_reserve_blocks=None, enable_prefix_caching=None, cache=None, settings=None,
-                 attention_backend=None, decode_graph=None, merge_gpu_jobs=None, prepare_ahead=None):
+                 attention_backend=None, decode_graph=None, merge_gpu_jobs=None, prepare_ahead=None,
+                 prefill_graph=None):
         """Startup: everything here is fixed for the life of the engine.
         Every size argument left as None comes from settings (default: config.env, see engine/config.py);
         an argument passed here wins.
@@ -30,6 +32,7 @@ class LLMEngine:
             (None = max_num_seqs: one block for every running request, the most one decode step can need).
         attention_backend: "auto" | "torch" | "flashinfer" (None = MINI_ENGINE_ATTENTION_BACKEND).
         decode_graph: "auto" | "on" | "off" (None = MINI_ENGINE_DECODE_GRAPH): record the decode step now, replay it later.
+        prefill_graph: "auto" | "on" | "off" (None = MINI_ENGINE_PREFILL_GRAPH): the same for steps with a prefill.
         merge_gpu_jobs: "auto" | "on" | "off" (None = MINI_ENGINE_MERGE_GPU_JOBS): join each layer's small operations.
         prepare_ahead: "auto" | "on" | "off" (None = MINI_ENGINE_PREPARE_AHEAD): launch the next decode step before
         this one's tokens are read, so the GPU does not wait for Python. Needs recorded decode steps.
@@ -78,6 +81,9 @@ class LLMEngine:
         self.merged_layer = make_merged_layer(pick(merge_gpu_jobs, settings.merge_gpu_jobs), cfg, self.device)
         self.decode_graphs = make_decode_graphs(pick(decode_graph, settings.decode_graph), weights, cfg, cache,
                                                 self.attention_backend, max_num_seqs, self.merged_layer)      # None = not used
+        self.prefill_graphs = make_prefill_graphs(pick(prefill_graph, settings.prefill_graph), weights, cfg, cache,
+                                                  max_num_seqs, max_num_batched_tokens, self.decode_graphs,
+                                                  self.merged_layer)                          # None = not used
         if self.merged_layer is not None:                       # after the recordings: they get the version made for them
             self.merged_layer.compile_ahead(weights)
         prepare_ahead = pick(prepare_ahead, settings.prepare_ahead)
@@ -166,6 +172,8 @@ class LLMEngine:
             assert bool((step_input.step_inp_tok_ids != UNKNOWN_TOKEN_ID).all()), "a token was used before it was read"
             if self.decode_graphs is not None and self.decode_graphs.can_run(step_input):
                 logits = self.decode_graphs.run(step_input)                            # [R, vocab] one launch
+            elif self.prefill_graphs is not None and self.prefill_graphs.can_run(step_input):
+                logits = self.prefill_graphs.run(step_input)                           # [R, vocab] one launch
             else:
                 logits = forward_batch(step_input, self.weights, self.cfg, self.cache, self.attention_backend,
                                        self.merged_layer)                              # [R, vocab]

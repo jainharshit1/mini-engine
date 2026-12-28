@@ -32,6 +32,7 @@ class Settings:
     dtype: str                               # "auto" | "float32" | "bfloat16" | "float16": weights and KV cache
     attention_backend: str                   # "auto" | "torch" | "flashinfer": which attention code runs
     decode_graph: str                        # "auto" | "on" | "off": record the decode step at startup, then replay it
+    prefill_graph: str                       # "auto" | "on" | "off": the same for steps that contain a prefill
     merge_gpu_jobs: str                      # "auto" | "on" | "off": join a layer's small operations (torch.compile)
     prepare_ahead: str                       # "auto" | "on" | "off": launch the next decode step before reading this one
     engine_process: str                      # server only, "on" | "off": the engine in a process of its own
@@ -133,6 +134,7 @@ PARSER_OF_KEY = {
     "DTYPE": ("dtype", _one_of((AUTO, *TORCH_DTYPE_OF_NAME))),
     "ATTENTION_BACKEND": ("attention_backend", _one_of(ATTENTION_BACKEND_NAMES)),
     "DECODE_GRAPH": ("decode_graph", _one_of(AUTO_ON_OFF)),
+    "PREFILL_GRAPH": ("prefill_graph", _one_of(AUTO_ON_OFF)),
     "MERGE_GPU_JOBS": ("merge_gpu_jobs", _one_of(AUTO_ON_OFF)),
     "PREPARE_AHEAD": ("prepare_ahead", _one_of(AUTO_ON_OFF)),
     "ENGINE_PROCESS": ("engine_process", _one_of(("on", OFF))),

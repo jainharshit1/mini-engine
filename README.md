@@ -107,7 +107,7 @@ Linux with an NVIDIA GPU. The code is the same; `config.env` picks the GPU by it
 ```
 pip install -e ".[dev,gpu]"                              # driver with CUDA 13; for CUDA 12 see gpu.md below
 flashinfer download-kernels --mode minimal
-python -m pytest -q tests/test_attention_backends.py tests/test_decode_graph.py tests/test_merged_layer.py tests/test_prepare_ahead.py     # nothing should be skipped
+python -m pytest -q tests/test_attention_backends.py tests/test_decode_graph.py tests/test_prefill_graph.py tests/test_merged_layer.py tests/test_prepare_ahead.py     # nothing should be skipped
 python scripts/bench_engine.py mini
 ```
 
@@ -121,6 +121,7 @@ Everything is in [`config.env`](config.env), with a comment on each line. The on
 |---|---|---|
 | `MINI_ENGINE_DEVICE` | `auto` | `cpu` or `cuda` |
 | `MINI_ENGINE_DECODE_GRAPH` | `auto` | on a GPU: record the decode step at startup, much less waiting for Python |
+| `MINI_ENGINE_PREFILL_GRAPH` | `auto` | the same for steps that contain a prefill |
 | `MINI_ENGINE_MERGE_GPU_JOBS` | `auto` | on a GPU: fewer, bigger GPU jobs per layer (`torch.compile`) |
 | `MINI_ENGINE_PREPARE_AHEAD` | `auto` | on a GPU: launch the next decode step while this one still runs |
 | `MINI_ENGINE_ENGINE_PROCESS` | `on` | server: the engine in a process of its own |

@@ -23,10 +23,10 @@ PROMPTS = [[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], [21, 22, 23], [1, 2, 3, 4, 5, 6, 7, 
 class FakeRecordedDecode:
     """Same rules as FlashInferRecordedDecode: plan() copies into fixed tensors, run() reads only those."""
 
-    def __init__(self, cfg, cache, num_rows, workspace):
+    def __init__(self, cfg, cache, num_rows, workspace, max_num_block_ids=None):
         self.num_rows = num_rows
         self.first_block = torch.zeros(num_rows + 1, dtype=torch.int32)
-        self.block_ids = torch.zeros(num_rows * cache.max_blocks_per_req, dtype=torch.int32)
+        self.block_ids = torch.zeros(max_num_block_ids or num_rows * cache.max_blocks_per_req, dtype=torch.int32)
         self.len_last_block = torch.zeros(num_rows, dtype=torch.int32)
 
     def plan(self, buffers):
@@ -58,7 +58,7 @@ def use_fake_recordings(monkeypatch):
         recording = FakeRecording(compute)
         return recording, recording.logits
     monkeypatch.setattr(decode_graph, "FlashInferRecordedDecode", FakeRecordedDecode)
-    monkeypatch.setattr(DecodeGraphRunner, "_record", record)
+    monkeypatch.setattr(DecodeGraphRunner, "record_jobs", record)
     monkeypatch.setattr(FakeRecording, "num_replays", 0)
 
 

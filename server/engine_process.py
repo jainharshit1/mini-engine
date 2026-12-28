@@ -37,7 +37,8 @@ def load_engine():
     return engine, (f"{settings.model_dir.name} ready in {time.perf_counter() - start:.1f} s on "
                     f"{describe_device(settings.torch_device)}, {settings.torch_dtype}, attention: {engine.attention_backend.name}, "
                     f"merged jobs: {on_or_off(engine.merged_layer is not None)}, "
-                    f"decode graph: {on_or_off(engine.decode_graphs is not None)}, prepare ahead: {on_or_off(engine.prepare_ahead)}")
+                    f"decode graph: {on_or_off(engine.decode_graphs is not None)}, "
+                    f"prefill graph: {on_or_off(engine.prefill_graphs is not None)}, prepare ahead: {on_or_off(engine.prepare_ahead)}")
 
 
 def run_engine_process(load, commands, messages):

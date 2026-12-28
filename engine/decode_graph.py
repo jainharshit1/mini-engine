@@ -9,7 +9,7 @@ A recorded job names fixed memory addresses and a fixed number of rows, so
     - the inputs live in tensors made once per size (DecodeInputBuffers); every step copies new values into them
     - a few sizes S are recorded (1, 2, 4, 8, 16, 24, ...); R requests use the smallest S >= R, and the S - R
       padding rows are dummies: they read and write only the pool's padding block, and their result is dropped.
-Steps with a prefill are not recorded (their size varies too much): forward_batch runs them as before.
+Steps with a prefill: engine/prefill_graph.py.
 """
 import time
 from functools import partial
@@ -128,11 +128,11 @@ class DecodeGraphRunner:
                               self.merged_layer)
             compute()                                        # not recorded: compiles and loads the kernels, which
                                                              # must not happen in the middle of a recording
-            self.recording_of_size[size], self.logits_of_size[size] = self._record(compute)
+            self.recording_of_size[size], self.logits_of_size[size] = self.record_jobs(compute)
             self.buffers_of_size[size], self.attention_of_size[size] = buffers, attention
         self.seconds_to_record = time.perf_counter() - start
 
-    def _record(self, compute):
+    def record_jobs(self, compute):
         """Record the GPU jobs that compute() launches -> (recording, its output tensor)."""
         recording = torch.cuda.CUDAGraph()
         with torch.cuda.graph(recording, pool=self.shared_memory_pool):

@@ -16,6 +16,7 @@ from engine.config import AUTO
 
 # memory FlashInfer uses to split one long request over several thread blocks (its documented recommendation)
 FLASHINFER_WORKSPACE_BYTES = 128 * 1024 * 1024
+FLASHINFER_MAX_QUERY_TILE = 128                     # rows its prefill kernel handles together: 16, 64 or 128
 FLASHINFER_DTYPES = (torch.bfloat16, torch.float16)
 
 
@@ -113,7 +114,7 @@ class FlashInferRecordedDecode:
     part of the recording. run() is called only while recording."""
     name = "flashinfer"
 
-    def __init__(self, cfg, cache, num_rows, workspace):
+    def __init__(self, cfg, cache, num_rows, workspace, max_num_block_ids=None):
         import flashinfer
         self.sizes = dict(num_qo_heads=cfg["num_attention_heads"], num_kv_heads=cfg["num_key_value_heads"],
                           head_dim=cfg["head_dim"], page_size=cache.block_size, q_data_type=cache.k.dtype,
@@ -121,22 +122,71 @@ class FlashInferRecordedDecode:
         fixed_tensor = lambda length: torch.zeros(length, dtype=torch.int32, device=cache.device)
         self.kernel = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
             workspace, kv_layout="NHD", use_cuda_graph=True, paged_kv_indptr_buffer=fixed_tensor(num_rows + 1),
-            paged_kv_indices_buffer=fixed_tensor(num_rows * cache.max_blocks_per_req),
+            paged_kv_indices_buffer=fixed_tensor(max_num_block_ids or num_rows * cache.max_blocks_per_req),
             paged_kv_last_page_len_buffer=fixed_tensor(num_rows))
         self.launch_info = None                                        # what the recording was made with
 
     def plan(self, buffers):
         self.kernel.plan(indptr=buffers.first_block_index_of_req, indices=buffers.block_ids,
                          last_page_len=buffers.len_last_block_of_req, **self.sizes)
-        launch_info = list(getattr(self.kernel, "_plan_info", None) or [])     # sizes and offsets inside the recording
-        if self.launch_info is None:
-            self.launch_info = launch_info
-        if launch_info != self.launch_info:                            # a replay would then compute something wrong
-            raise RuntimeError(f"FlashInfer planned another launch ({launch_info}) than the recorded one "
-                               f"({self.launch_info}); run with MINI_ENGINE_DECODE_GRAPH=off")
+        self.launch_info = check_launch_is_the_recorded_one(self.kernel, self.launch_info, "MINI_ENGINE_DECODE_GRAPH")
 
     def run(self, q, layer, cache, is_last_layer):
         return self.kernel.run(q, cache.paged_k_v(layer))              # 1 query per request in every layer
+
+
+class FlashInferRecordedPrefill:
+    """The attention of a recorded step with a prefill: num_tokens tokens of num_rows requests, some of them padding
+    (engine/prefill_graph.py). FlashInfer's prefill kernel in its recording mode for all layers but the last; there,
+    with 1 query per request, the recorded decode kernel. plan() and run(): see FlashInferRecordedDecode."""
+    name = "flashinfer"
+
+    def __init__(self, cfg, cache, num_tokens, num_rows, max_num_block_ids, workspace):
+        import flashinfer
+        self.sizes = dict(num_qo_heads=cfg["num_attention_heads"], num_kv_heads=cfg["num_key_value_heads"],
+                          head_dim_qk=cfg["head_dim"], page_size=cache.block_size, q_data_type=cache.k.dtype,
+                          kv_data_type=cache.k.dtype)
+        self.num_tokens = num_tokens
+        fixed_tensor = lambda length: torch.zeros(length, dtype=torch.int32, device=cache.device)
+        self.kernel = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            workspace, kv_layout="NHD", use_cuda_graph=True, qo_indptr_buf=fixed_tensor(num_rows + 1),
+            paged_kv_indptr_buf=fixed_tensor(num_rows + 1), paged_kv_indices_buf=fixed_tensor(max_num_block_ids),
+            paged_kv_last_page_len_buf=fixed_tensor(num_rows))
+        self.last_layer = FlashInferRecordedDecode(cfg, cache, num_rows, workspace, max_num_block_ids)
+        self.launch_info = None                                        # what the recording was made with
+
+    def plan(self, buffers):
+        assert int(buffers.first_query_index_of_req[-1]) == self.num_tokens, "a recording needs all its tokens"
+        self.kernel.plan(qo_indptr=buffers.first_query_index_of_req, paged_kv_indptr=buffers.first_block_index_of_req,
+                         paged_kv_indices=buffers.block_ids, paged_kv_last_page_len=buffers.len_last_block_of_req,
+                         causal=True, **self.sizes)
+        self.launch_info = check_launch_is_the_recorded_one(self.kernel, self.launch_info, "MINI_ENGINE_PREFILL_GRAPH")
+        self.last_layer.plan(buffers)
+
+    def run(self, q, layer, cache, is_last_layer):
+        if is_last_layer:
+            return self.last_layer.run(q, layer, cache, is_last_layer)            # [G, H, D]
+        return self.kernel.run(q, cache.paged_k_v(layer))                         # [T, H, D]
+
+
+def check_launch_is_the_recorded_one(kernel, recorded_launch_info, setting):
+    """The sizes and offsets of a kernel's launch are part of its recording. Returns them (the first plan sets them);
+    raises if a later plan wants others, because a replay would then compute something wrong."""
+    launch_info = list(getattr(kernel, "_plan_info", None) or [])
+    if recorded_launch_info is not None and launch_info != recorded_launch_info:
+        raise RuntimeError(f"FlashInfer planned another launch ({launch_info}) than the recorded one "
+                           f"({recorded_launch_info}); run with {setting}=off")
+    return launch_info
+
+
+def flashinfer_workspace_bytes(cfg, num_tokens, num_rows):
+    """Space for the recorded prefill kernel's partial results. It cuts the queries into tiles of at most 128 rows (a row
+    = one query of one head in a K/V head's group), at most one partly empty tile per request, and stores
+    head_dim + 1 32-bit numbers per row and K/V head."""
+    H, KV, D = cfg["num_attention_heads"], cfg["num_key_value_heads"], cfg["head_dim"]
+    tile = FLASHINFER_MAX_QUERY_TILE
+    num_tiles = math.ceil(num_tokens * (H // KV) / tile) + num_rows
+    return max(FLASHINFER_WORKSPACE_BYTES, H * num_tiles * tile * (D + 1) * 4)
 
 
 def running_total_from_zero(counts):
