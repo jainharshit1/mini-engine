@@ -17,9 +17,25 @@ ideas as vLLM. No `transformers` model code: that library only provides the toke
 | Attention backends | plain PyTorch, or FlashInfer's paged attention kernels on a GPU |
 | Server | OpenAI's chat format, streaming, API keys; a user who leaves frees their memory |
 
-**Status (Dec 26, 2026).** The engine is developed and tested on a CPU. GPU support and the FlashInfer backend are
-written and tested without a GPU, but **have not run on a real GPU yet**. The server is a first version.
-[NOTES.md](NOTES.md) lists what will be reworked.
+## Results
+
+Qwen3-0.6B in BF16 on one NVIDIA RTX A5000, against vLLM 0.26.0 on the same machine. Both servers got the same 1,000
+ShareGPT requests from vLLM's own benchmark tool, with greedy decoding. Averages of 2 runs (Dec 28, 2026):
+
+| Users | Tokens/s, mini-engine | vLLM | Share | Median time to first token | vLLM |
+|---|---|---|---|---|---|
+| 32 | 4,893 | 4,752 | 103% | 24.8 ms | 38.0 ms |
+| 64 | 6,172 | 6,003 | 103% | 34.7 ms | 50.5 ms |
+
+What made it fast on the GPU (the engine alone, decode tokens/s, 256 new tokens per request):
+
+| Requests | Jobs launched one by one | + recorded steps (CUDA graphs) | + merged jobs (`torch.compile`) | + next step prepared ahead | vLLM |
+|---|---|---|---|---|---|
+| 1 | 56 | 183 | 277 | 341 | 366 |
+| 64 | 3,257 | 5,938 | 7,581 | 8,402 | 7,968 |
+
+This is one small model on one GPU; with a single request vLLM is still faster. How each step works, and all numbers:
+[architecture_docs/gpu.md](architecture_docs/gpu.md). What is left to do: [NOTES.md](NOTES.md).
 
 ## Install
 
@@ -143,7 +159,7 @@ python scripts/bench_engine.py mini   # the engine alone on ShareGPT prompts, to
 ```
 
 First result, one request on a laptop CPU in FP32: the KV cache cut the time per token from 224 ms to 90 ms
-(2.5 times faster) with the same output. All measurements: [results.md](results.md).
+(2.5 times faster) with the same output. CPU measurements: [results.md](results.md); GPU: [architecture_docs/gpu.md](architecture_docs/gpu.md).
 
 ## Folders
 
@@ -155,7 +171,7 @@ tests/                the tests (most use a tiny random model and take seconds)
 architecture_docs/    how it all works, with diagrams
 config.env            the settings
 NOTES.md              design decisions and what is left to do
-results.md            measurements
+results.md            first measurements, on a CPU
 ```
 
 **Start with [architecture_docs/README.md](architecture_docs/README.md)** to understand the design.

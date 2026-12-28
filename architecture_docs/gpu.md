@@ -53,7 +53,17 @@ vLLM with our attention kernel (FlashInfer instead of its choice, FlashAttention
 So the kernel explains about two thirds of our lead with 64 requests, and why we are behind with 1. Its prefill of 1
 request took 6.3 ms, ours 13.4 ms.
 
-What is left: steps with a prefill in them. They are recorded now (below), **not measured yet**, and not prepared ahead. Before that: 12% of the steps but 30% of the time
+With recorded prefill steps (below), through the server with two processes, 2 runs each, Dec 28:
+
+| Users | Tokens/s, not recorded | Recorded | vLLM | Share | Median ms per token, ours / vLLM | Median ms to first token, ours / vLLM |
+|---|---|---|---|---|---|---|
+| 32 | 4,651 | 4,893 (+5.2%) | 4,752 | 103% | 6.21 / 6.32 | 24.8 / 38.0 |
+| 64 | 6,061 | 6,172 (+1.8%) | 6,003 | 103% | 9.69 / 9.73 | 34.7 / 50.5 |
+
+Engine alone, prefill of 1 request (24 tokens): 13.4 -> 5.2 ms; vLLM 6.3 ms with the same kernel, 9.5 with its own.
+
+What is left: steps with a prefill are not prepared ahead, and with 64 users recording them gained less than expected.
+Before they were recorded: 12% of the steps but 30% of the time
 with 32 users, 18% and 35% with 64.
 
 ## Settings

@@ -207,7 +207,8 @@ replayed (`engine/decode_graph.py`): 50% (1) to 74% (64) of vLLM. Then the small
 - [x] Measure how many steps contain a prefill with real traffic: 12% of the steps and 30% of the time (32 users), 18% and
       35% (64).
 - [x] Record steps with a prefill (`engine/prefill_graph.py`).
-- [ ] Measure `MINI_ENGINE_PREFILL_GRAPH` on the GPU.
+- [x] Measure `MINI_ENGINE_PREFILL_GRAPH` on the GPU: +5.2% (32 users), +1.8% (64).
+- [ ] Find out why the gain with 64 users is small: large steps, dummies, or the kernel's larger groups of queries.
 - [ ] Prepare steps with a prefill ahead.
 - [ ] Compare answers with the `torch` backend; on a T4 also check that FP16 does not overflow.
 - [ ] Benchmark `flashinfer` against `torch` and record both in `results.md`.
