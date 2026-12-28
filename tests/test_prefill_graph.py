@@ -184,13 +184,45 @@ def test_choice():
         choose("on", object(), 2000)
 
 
+LARGE_STEPS = dict(max_num_seqs=10, max_num_batched_tokens=600, max_len_cache=256, block_size=16, max_waiting=20)
+# prompt lengths that arrive together. The tiny model has 256 positions, so several prompts fill the large sizes
+PROMPT_LENGTHS_OF_GROUP = [[1], [40, 86], [128], [129], [200, 50, 60], [200, 200, 111], [220, 220, 160], [17, 3], [90]]
+
+
+def run_large_steps(engine, cfg):
+    """Every group joins while earlier requests decode. Returns the number of tokens of every step."""
+    request_id, num_tokens_of_step = 0, []
+
+    def step():
+        engine.step()
+        num_tokens_of_step.append(engine.last_num_scheduled_tokens)
+    for lengths in PROMPT_LENGTHS_OF_GROUP:
+        for length in lengths:
+            prompt = [(7 * request_id + j) % cfg["vocab_size"] for j in range(length)]
+            engine.add_request(request_id, prompt, SamplingParams(temperature=0, max_tokens=6 + request_id, ignore_eos=True))
+            request_id += 1
+        for _ in range(4):
+            step()
+    while engine.has_unfinished_requests():
+        step()
+    return num_tokens_of_step
+
+
+def test_large_steps_reach_every_size():
+    """The GPU test below is only worth something if its steps use all four recordings."""
+    engine = LLMEngine(W, CFG, **LARGE_STEPS)
+    num_tokens_of_step = run_large_steps(engine, CFG)
+    sizes = {next(s for s in (128, 256, 512, 1024) if s >= n) for n in num_tokens_of_step if n > LARGE_STEPS["max_num_seqs"]}
+    assert sizes == {128, 256, 512, 1024}
+
+
 @needs_flashinfer_gpu
 @torch.inference_mode()
 @pytest.mark.parametrize("merge_gpu_jobs", ["off", "on"])
 def test_real_recording_matches_the_normal_step(gpu_model, merge_gpu_jobs):  # noqa: F811
     """Every step with a prefill, both ways on the same cache, with requests coming and going."""
     weights, cfg = gpu_model
-    engine = LLMEngine(weights, cfg, max_num_seqs=10, max_num_batched_tokens=600, max_len_cache=700, block_size=16,
+    engine = LLMEngine(weights, cfg, **LARGE_STEPS,
                        attention_backend="flashinfer", decode_graph="on", prefill_graph="on", merge_gpu_jobs=merge_gpu_jobs)
     assert engine.prefill_graphs.sizes == [128, 256, 512, 1024]
     normal = FlashInferAttentionBackend(cfg, engine.cache)
@@ -205,14 +237,7 @@ def test_real_recording_matches_the_normal_step(gpu_model, merge_gpu_jobs):  # n
         worst = max(worst, float((actual - expected).abs().max() / expected.abs().max()))
         return actual
     engine.prefill_graphs.run = run_both
-    lengths = [1, 40, 127, 128, 129, 250, 300, 511, 512, 600, 17, 90, 400, 3]
-    for i, length in enumerate(lengths):
-        prompt = [(7 * i + j) % cfg["vocab_size"] for j in range(length)]
-        engine.add_request(i, prompt, SamplingParams(temperature=0, max_tokens=10 + 5 * i, ignore_eos=True))
-        engine.step()
-        engine.step()
-    while engine.has_unfinished_requests():
-        engine.step()
+    run_large_steps(engine, cfg)
     assert sizes_seen == {128, 256, 512, 1024}
     assert worst < 0.15, worst                           # the limit and its reason: test_decode_graph.py
 
