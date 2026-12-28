@@ -13,7 +13,7 @@ How mini-engine is designed, with every diagram and flow in one place. To instal
 | [paged_kv_cache.md](paged_kv_cache.md) | K/V blocks, giving them on demand, preemption |
 | [prefix_caching.md](prefix_caching.md) | sharing K/V between requests with the same beginning, cache salt |
 | [gpu.md](gpu.md) | device support, the two attention backends |
-| [server.md](server.md) | the HTTP server, its two threads, API keys, errors |
+| [server.md](server.md) | the HTTP server, its two processes, API keys, errors |
 | [configuration.md](configuration.md) | every setting |
 | [../NOTES.md](../NOTES.md) | decisions with their reasons, and what is left to rework |
 
@@ -22,15 +22,15 @@ How mini-engine is designed, with every diagram and flow in one place. To instal
 ```mermaid
 flowchart TD
     U["Users: any OpenAI client, ask_server.py"] <-->|HTTP| APP
-    subgraph S["server/ (server thread)"]
+    subgraph S["server/ (server process)"]
         APP["app.py + auth.py<br/>check key, chat template, tokenize"]
         DET["detokenizer.py<br/>tokens to text"]
     end
-    subgraph Q["messages between the threads"]
-        CQ["command_queue<br/>add, abort"]
-        OQ["one output queue per user<br/>tokens"]
+    subgraph Q["messages between the processes"]
+        CQ["pipe to the engine<br/>add, abort"]
+        OQ["pipe to the server<br/>one message per step"]
     end
-    subgraph E["engine/ (engine thread)"]
+    subgraph E["engine/ (engine process)"]
         ENG["LLMEngine.step()"]
         SCH["Scheduler<br/>who runs, how many tokens"]
         BAT["InputBatch<br/>one table row per running request"]
@@ -53,7 +53,7 @@ flowchart TD
 `server/` imports `engine/`, never the other way round. The scripts `generate.py` and `bench_batch.py` use the
 engine directly, without the server.
 
-![The two threads and their queues](assets/server_two_threads.svg)
+![The two processes and their pipes](assets/server_two_processes.svg)
 
 ## 2. One engine step
 
@@ -116,7 +116,7 @@ Both follow one example step with block size 16: request A prefills 5 tokens (bl
 | [2 · One step through the model](assets/whiteboard/2_one_step_through_the_model.png) | every shape in the 28 layers |
 | [3 · Attention and KV cache](assets/whiteboard/3_attention_and_kv_cache.png) | attention inside one layer, and which blocks it reads |
 | [4 · Persistent batch](assets/whiteboard/4_persistent_batch.png) | `prepare()`, `append_tokens()`, `condense()` |
-| [5 · Server](assets/whiteboard/5_server.png) | the two threads and their messages |
+| [5 · Server](assets/whiteboard/5_server.png) | the server and the engine loop with their messages (drawn when both were threads of one process) |
 | [tensor_atlas.html](assets/tensor_atlas.html) | every tensor of the step drawn cell by cell (download it and open it in a browser) |
 
 ![One engine step through the model, with shapes](assets/whiteboard/2_one_step_through_the_model.png)

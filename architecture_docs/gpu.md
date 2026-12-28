@@ -13,15 +13,30 @@ The same code runs on a laptop CPU and on any NVIDIA GPU. Only settings change.
 Runs on an RTX A5000 with PyTorch 2.11.0+cu128 and FlashInfer 0.6.10. Decode speed in tokens/s, all requests together
 (ShareGPT prompts, BF16, 256 new tokens, `scripts/bench_engine.py`, Dec 26-27, 2026; in brackets: share of vLLM):
 
-| Requests | Job by job | Recorded | + merged jobs | vLLM 0.26.0 |
-|---|---|---|---|---|
-| 1 | 56 (15%) | 183 (50%) | 277 (76%) | 366 |
-| 8 | 423 (19%) | 1,266 (55%) | 1,871 (82%) | 2,282 |
-| 32 | 1,713 (29%) | 3,917 (67%) | 5,329 (92%) | 5,815 |
-| 64 | 3,257 (41%) | 5,938 (74%) | 7,581 (95%) | 7,975 |
+| Requests | Job by job | Recorded | + merged jobs | + next step prepared ahead | vLLM 0.26.0 |
+|---|---|---|---|---|---|
+| 1 | 56 (15%) | 183 (50%) | 277 (76%) | 341 (93%) | 366 |
+| 8 | 423 (19%) | 1,266 (56%) | 1,871 (82%) | 2,292 (100%) | 2,281 |
+| 32 | 1,713 (30%) | 3,917 (68%) | 5,329 (92%) | 6,110 (105%) | 5,797 |
+| 64 | 3,257 (41%) | 5,938 (75%) | 7,581 (95%) | 8,402 (105%) | 7,968 |
 
-Prefill in ms with merged jobs: 13.7 / 23.4 / 125.1 / 266.7; vLLM: 9.2 / 29.3 / 136.7 / 271.9.
-Preparing a step ahead (below) was written after this and is **not measured on a GPU yet**.
+The last two columns are averages of 3 runs, the others are single runs.
+
+Prefill in ms: 13.6 / 23.0 / 126 / 270; vLLM: 9.5 / 29.2 / 134 / 273.
+
+Through the HTTP server, engine still in a thread of the server (vLLM's benchmark tool, ShareGPT, 1,000 requests, 100
+for 1 user, average of 2 runs, Dec 28):
+
+| Users | Tokens/s, ours | vLLM | Share | Median ms per token, ours / vLLM | Median ms to first token, ours / vLLM |
+|---|---|---|---|---|---|
+| 1 | 316 | 341 | 93% | 3.11 / 2.81 | 18.4 / 23.8 |
+| 8 | 1,900 | 1,956 | 97% | 4.04 / 3.90 | 22.9 / 25.3 |
+| 32 | 4,553 | 4,668 | 98% | 6.68 / 6.42 | 28.6 / 39.7 |
+| 64 | 5,958 | 5,982 | 100% | 10.07 / 9.75 | 36.9 / 51.6 |
+
+What is left: the server's own work (4-6%, see [server.md](server.md), now in a process of its own, **not measured yet**)
+and steps with a prefill in them, which are neither recorded nor prepared ahead: 12% of the steps but 30% of the time
+with 32 users, 18% and 35% with 64.
 
 ## Settings
 

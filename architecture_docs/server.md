@@ -1,7 +1,7 @@
 # The server
 
 Code: `server/` (next to `engine/`), `scripts/serve.py`, `scripts/ask_server.py`.
-Tests: `tests/test_server.py`.
+Tests: `tests/test_server.py`, `tests/test_engine_process.py`.
 
 `server/` imports `engine/`, never the other way round: the engine still works alone in scripts and benchmarks.
 
@@ -24,29 +24,54 @@ print(answer.choices[0].message.content)
 
 `http://127.0.0.1:8000/docs` shows a page where requests can be tried in the browser.
 
-## Two threads
+## Two processes
 
-`LLMEngine.step()` blocks, but users come and go at any moment. So one thread talks to users and another
-runs the engine, and they only exchange messages:
+`LLMEngine.step()` blocks, but users come and go at any moment. So the engine runs on its own, and the server only
+exchanges messages with it. Since Dec 28 it has its own **process**, because one Python process runs one thread's
+Python code at a time: turning 64 tokens into text and JSON held the engine up between its steps. Measured before the
+split (ShareGPT, 1,000 requests, RTX A5000): 4,752 tokens/s without and 4,553 with the server for 32 users (-4%),
+6,365 and 5,958 for 64 (-6%). The gain of the split is not measured yet.
 
-| | Server thread | Engine thread |
+```
+Process 1: server                             Process 2: engine
+HTTP, text -> tokens                          EngineLoop: scheduler, KV cache, GPU, sampling
+tokens -> text, JSON       --- commands -->   the only code that touches LLMEngine, so no locks
+sends the answers          <-- messages ---   one message per step, with everybody's new token
+```
+
+| Direction | Messages |
+|---|---|
+| server -> engine | `AddCommand`, `AbortCommand`, `ShutdownCommand` |
+| engine -> server | `EngineReady` (first), `RequestAccepted`, `RequestRejected`, `StepOutputs`, `EngineStopped` (last) |
+
+The engine loop: apply all commands, run one step, send its tokens, repeat. With no work it sleeps until a command
+arrives. A new request therefore waits for at most the step that is running.
+
+| Thread | In | Does |
 |---|---|---|
-| Runs | the web app, `AsyncEngine.generate()` for every user | `AsyncEngine._run_engine_loop()` |
-| Touches `LLMEngine` | **never** | the only one that does, so no locks are needed |
+| event loop | server | everything for the users; owns `stream_of_request` |
+| `receiver` | server | reads the pipe, hands each message to the event loop |
+| main | engine | `EngineLoop.run()` |
+| `sender` | engine | writes to the pipe, so a slow server never holds the engine up |
 
-| Queue | How many | Carries |
-|---|---|---|
-| `command_queue` | one, shared | `AddCommand`, `AbortCommand` (server -> engine) |
-| `RequestStream.queue` | one per user | `RequestAccepted`, `RequestOutput`s, or an error (engine -> server) |
+| When | What happens |
+|---|---|
+| the engine raises, or its process dies | every user gets an error, `/health` answers 503 |
+| the server process dies, even by `kill -9` | the engine's pipe closes and it ends: the GPU memory is not left taken |
+| Ctrl+C | both processes get it; the engine ignores it and waits for the server's `ShutdownCommand` |
+| a user leaves | the request is aborted; tokens already on their way are dropped |
+| the model cannot be loaded | `serve.py` ends with the reason |
 
-The engine loop: apply all commands, run one step, deliver its tokens, repeat. With no work it sleeps until a
-command arrives. A new request therefore waits for at most the step that is running.
+`MINI_ENGINE_ENGINE_PROCESS=off` runs the same `EngineLoop` in a thread of the server process (`EngineThread`), as before
+the split. The tests use it to look inside the engine, and it allows a comparison.
 
 ## Files
 
 | File | Contents |
 |---|---|
-| `async_engine.py` | `AsyncEngine`, `RequestStream`: the bridge. Knows nothing about HTTP or text |
+| `async_engine.py` | `AsyncEngine`, `RequestStream`: the server's side of the bridge. Knows nothing about HTTP or text |
+| `engine_loop.py` | `EngineLoop`, the messages, and `EngineThread` |
+| `engine_process.py` | `EngineProcess`, `run_engine_process`, `load_engine` |
 | `detokenizer.py` | `IncrementalDetokenizer`: holds text back while a character is incomplete (emoji, Hindi) |
 | `schemas.py` | `ChatCompletionRequest` and the shapes of the answers |
 | `auth.py` | API key -> `Tenant` (name, secret cache salt) |
@@ -101,8 +126,8 @@ something that adds HTTPS in front (nginx, Caddy), or the keys can be read on th
 
 ## Stopping
 
-Ctrl+C: no new requests, running answers get `GRACE_SECONDS` (5), then the engine thread ends after its current step.
+Ctrl+C: no new requests, running answers get `GRACE_SECONDS` (5), then the engine ends after its current step.
 
 ## Known limits
 
-NOTES #5b has the list to rework: engine in its own process, `stop` strings, `n > 1`, `/metrics`, load test.
+NOTES #5b has the list to rework: `stop` strings, `n > 1`, `/metrics`, load test.

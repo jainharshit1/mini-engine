@@ -21,6 +21,7 @@ MINI_ENGINE_NUM_BLOCKS=auto
 MINI_ENGINE_ADMISSION_RESERVE_BLOCKS=2
 MINI_ENGINE_ENABLE_PREFIX_CACHING=no
 MINI_ENGINE_NUM_THREADS=AUTO
+MINI_ENGINE_ENGINE_PROCESS=on
 MINI_ENGINE_HOST=127.0.0.1
 MINI_ENGINE_PORT=8000
 MINI_ENGINE_API_KEYS_FILE=none
@@ -38,7 +39,7 @@ def test_reads_every_setting(tmp_path):
     assert s.model_dir == ROOT / "Qwen3-0.6B"                       # relative -> inside the project folder
     assert (s.dtype, s.torch_dtype) == ("bfloat16", torch.bfloat16)
     assert (s.device, s.torch_device, s.attention_backend) == ("cpu", torch.device("cpu"), "torch")
-    assert (s.decode_graph, s.merge_gpu_jobs, s.prepare_ahead) == ("off", "auto", "on")
+    assert (s.decode_graph, s.merge_gpu_jobs, s.prepare_ahead, s.engine_process) == ("off", "auto", "on", "on")
     assert (s.max_num_seqs, s.max_num_batched_tokens, s.max_waiting, s.max_len_cache) == (4, 128, 10, 512)
     assert (s.block_size, s.num_blocks, s.admission_reserve_blocks, s.num_threads) == (32, None, 2, None)
     assert s.enable_prefix_caching is False

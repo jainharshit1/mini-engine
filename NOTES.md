@@ -197,14 +197,16 @@ These two parts are first versions. Come back to both.
 speed: 17 of each step's 18 ms went into launching jobs from Python. Since Dec 27 pure decode steps are recorded and
 replayed (`engine/decode_graph.py`): 50% (1) to 74% (64) of vLLM. Then the small jobs of a layer were merged
 (`engine/merged_layer.py`): 76% (1) to 95% (64). Then the next step is launched while the GPU runs this one
-(`MINI_ENGINE_PREPARE_AHEAD`); not measured on a GPU yet.
+(`MINI_ENGINE_PREPARE_AHEAD`): 93% (1) to 105% (64).
 
 - [x] Run `tests/test_attention_backends.py` and `tests/test_decode_graph.py` on a GPU: nothing may be skipped.
 - [x] Measure decode with and without `MINI_ENGINE_DECODE_GRAPH`.
 - [x] Measure `MINI_ENGINE_MERGE_GPU_JOBS` on the GPU.
-- [ ] Measure `MINI_ENGINE_PREPARE_AHEAD` on the GPU.
+- [x] Measure `MINI_ENGINE_PREPARE_AHEAD` on the GPU.
 - [ ] Merge across layers: the addition that ends a layer with the RMSNorm that starts the next one.
-- [ ] Steps that mix prefill and decode are not recorded: with real traffic, measure how many there are.
+- [x] Measure how many steps contain a prefill with real traffic: 12% of the steps and 30% of the time (32 users), 18% and
+      35% (64).
+- [ ] Record steps with a prefill and prepare them ahead.
 - [ ] Compare answers with the `torch` backend; on a T4 also check that FP16 does not overflow.
 - [ ] Benchmark `flashinfer` against `torch` and record both in `results.md`.
 - [x] Measure what planning costs per step: 0.10 ms, fine.
@@ -213,20 +215,22 @@ replayed (`engine/decode_graph.py`): 50% (1) to 74% (64) of vLLM. Then the small
 
 ### 5b. Server (first version built on Dec 26: `server/`, architecture_docs/server.md)
 
-**Status.** Works with the tiny test model on a CPU (`tests/test_server.py`). Not tried yet: the real model,
-a GPU, many users for a long time.
+**Status.** Measured on the RTX A5000 with 1 to 64 users on Dec 28: 93% to 100% of vLLM's tokens/s
+(architecture_docs/gpu.md). After that the engine moved to a process of its own; that gain is not measured yet.
 
-**Main idea.** `engine.step()` blocks, but requests arrive at any time. So: a server thread talks to
-users, an engine thread runs `step()` in a loop, and they only exchange messages through queues.
-**Only the engine thread touches `LLMEngine`**, so the scheduler and the cache need no locks and the
+**Main idea.** `engine.step()` blocks, but requests arrive at any time. So: the server process talks to
+users, the engine process runs `step()` in a loop, and they only exchange messages through two pipes.
+**Only the engine loop touches `LLMEngine`**, so the scheduler and the cache need no locks and the
 engine code does not change.
 
-**Where it runs.** In the same process, on the same machine as the engine: the laptop (CPU) for now, a
+**Where it runs.** On the same machine as the engine, in another process: the laptop (CPU) for now, a
 GPU machine later with no code change (`MINI_ENGINE_DEVICE=auto`).
 
 | File | Contents |
 |---|---|
-| `server/async_engine.py` | `AsyncEngine`: `start`, `shutdown`, `generate`, `abort`, `_run_engine_loop`, `_apply_commands`, `_deliver`; `RequestStream` |
+| `server/async_engine.py` | `AsyncEngine`: `start`, `shutdown`, `generate`, `abort`, `_on_message`, `_deliver`; `RequestStream` |
+| `server/engine_loop.py` | the messages, `EngineLoop`, `EngineThread` |
+| `server/engine_process.py` | `EngineProcess`, `run_engine_process`, `load_engine` |
 | `server/detokenizer.py` | `IncrementalDetokenizer`: `add_token`, `flush` |
 | `server/schemas.py` | request and response shapes in OpenAI's format |
 | `server/auth.py` | `load_api_keys`, `tenant_of_api_key` (does the server half of #4) |
@@ -239,7 +243,7 @@ New packages: `fastapi`, `uvicorn`.
 
 | Decision | Chosen | Why | Alternative |
 |---|---|---|---|
-| engine in a thread or a process | thread | much simpler | a separate process, as vLLM does, so Python web work cannot slow the GPU loop |
+| engine in a thread or a process | process since Dec 28 (first a thread) | web work cost 4% (32 users) to 6% (64) of the speed | a thread: `MINI_ENGINE_ENGINE_PROCESS=off` |
 | default temperature, top-p, top-k | the model's `generation_config.json` | its authors' recommendation | fixed OpenAI-style defaults |
 | Qwen3 thinking mode | off, can be turned on per request | same as `generate.py`, faster on the CPU | on |
 | no API keys file | allowed only on 127.0.0.1 | never an open server on a network by accident | always require a key |
@@ -250,8 +254,9 @@ Errors: 400 bad value or prompt too long, 401 wrong key, 429 waiting queue full,
 (`/health` reports it too). A user who disconnects is aborted, which frees the K/V blocks.
 
 **Rework later.**
-- [ ] Thread -> process, if a GPU benchmark shows that web work delays `step()`.
+- [x] Thread -> process: the GPU benchmark showed that web work delays `step()`.
+- [ ] Measure the gain of the engine process on the GPU.
 - [ ] `stop` strings, `n > 1`.
 - [ ] `/metrics`: running and waiting requests, free blocks, prefix hit rate, TTFT, time between tokens.
 - [ ] HTTPS in front when it is used over a network.
-- [ ] Load test with many users at once, on the GPU.
+- [x] Load test with many users at once, on the GPU (up to 64).

@@ -1,4 +1,6 @@
-"""The server package, with the tiny model: AsyncEngine alone, then a real HTTP server on a real port."""
+"""The server package, with the tiny model: AsyncEngine alone, then a real HTTP server on a real port.
+The engine runs in a thread here (EngineThread), so the tests can look inside it; tests/test_engine_process.py has
+the same server with the engine in its own process."""
 import asyncio
 import json
 import threading
@@ -13,6 +15,7 @@ from server.app import create_app, load_default_sampling
 from server.async_engine import AsyncEngine, EngineStoppedError
 from server.auth import ApiKeys, check_host_is_safe, load_api_keys
 from server.detokenizer import IncrementalDetokenizer
+from server.engine_loop import EngineThread
 from tests.tiny_model import CFG, make_tiny_weights
 
 MODEL = "tiny"
@@ -53,13 +56,13 @@ def params(max_tokens=20, **kwargs):
 
 def run_with_async_engine(engine, test):
     """Run `await test(async_engine)` and always stop the engine thread."""
-    async_engine = AsyncEngine(engine)
+    async_engine = AsyncEngine(EngineThread(engine))
     async_engine.start()
     try:
         return asyncio.run(asyncio.wait_for(test(async_engine), timeout=30))
     finally:
         async_engine.shutdown()
-        assert not async_engine.thread.is_alive()
+        assert not async_engine.engine_host.is_alive()
 
 
 async def tokens_of(async_engine, prompt, request_params, salt=None):
@@ -110,7 +113,7 @@ def test_a_bad_request_only_hurts_its_own_user():
 def test_queue_full_then_works_again():
     async def test(async_engine):
         streams = [await async_engine.generate([1, 2], params(LONG)) for _ in range(1)]
-        while not async_engine.engine.scheduler.running:
+        while not async_engine.engine_host.engine.scheduler.running:
             await asyncio.sleep(0.001)
         streams.append(await async_engine.generate([1, 2], params(LONG)))   # waits: only one runs at a time
         with pytest.raises(QueueFullError):
@@ -210,10 +213,12 @@ def test_no_keys_only_on_this_computer():
 # ---------------------------------------------------------------- over HTTP
 
 class running_server:
-    """`with running_server(engine) as client:` a real server on a free port, and an HTTP client for it."""
+    """`with running_server(engine) as client:` a real server on a free port, and an HTTP client for it.
+    engine: an LLMEngine (runs in a thread), or an EngineProcess."""
     def __init__(self, engine, **app_arguments):
         app_arguments = {"default_sampling": {"temperature": 0.0, "top_p": 1.0, "top_k": 0}, **app_arguments}
-        app = create_app(AsyncEngine(engine), WordTokenizer(), MODEL, **app_arguments)
+        host = EngineThread(engine) if isinstance(engine, LLMEngine) else engine
+        app = create_app(AsyncEngine(host), WordTokenizer(), MODEL, **app_arguments)
         self.server = uvicorn.Server(uvicorn.Config(app, port=0, log_level="error", timeout_graceful_shutdown=1))
         self.thread = threading.Thread(target=self.server.run)
 
