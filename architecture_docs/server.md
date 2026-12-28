@@ -30,7 +30,8 @@ print(answer.choices[0].message.content)
 exchanges messages with it. Since Dec 28 it has its own **process**, because one Python process runs one thread's
 Python code at a time: turning 64 tokens into text and JSON held the engine up between its steps. Measured before the
 split (ShareGPT, 1,000 requests, RTX A5000): 4,752 tokens/s without and 4,553 with the server for 32 users (-4%),
-6,365 and 5,958 for 64 (-6%). The gain of the split is not measured yet.
+6,365 and 5,958 for 64 (-6%). The split won back about 70% of that (Dec 28): 4,589 ->
+4,709 tokens/s for 32 users (+2.6%) and 5,950 -> 6,241 for 64 (+4.9%).
 
 ```
 Process 1: server                             Process 2: engine

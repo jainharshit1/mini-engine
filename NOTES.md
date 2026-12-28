@@ -216,7 +216,7 @@ replayed (`engine/decode_graph.py`): 50% (1) to 74% (64) of vLLM. Then the small
 ### 5b. Server (first version built on Dec 26: `server/`, architecture_docs/server.md)
 
 **Status.** Measured on the RTX A5000 with 1 to 64 users on Dec 28: 93% to 100% of vLLM's tokens/s
-(architecture_docs/gpu.md). After that the engine moved to a process of its own; that gain is not measured yet.
+(architecture_docs/gpu.md). The engine in a process of its own: 99% (32 users) and 104% (64).
 
 **Main idea.** `engine.step()` blocks, but requests arrive at any time. So: the server process talks to
 users, the engine process runs `step()` in a loop, and they only exchange messages through two pipes.
@@ -255,7 +255,7 @@ Errors: 400 bad value or prompt too long, 401 wrong key, 429 waiting queue full,
 
 **Rework later.**
 - [x] Thread -> process: the GPU benchmark showed that web work delays `step()`.
-- [ ] Measure the gain of the engine process on the GPU.
+- [x] Measure the gain of the engine process on the GPU: +2.6% (32 users), +4.9% (64).
 - [ ] `stop` strings, `n > 1`.
 - [ ] `/metrics`: running and waiting requests, free blocks, prefix hit rate, TTFT, time between tokens.
 - [ ] HTTPS in front when it is used over a network.

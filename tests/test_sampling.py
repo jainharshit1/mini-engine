@@ -39,6 +39,16 @@ def test_temperature_zero_is_argmax():
     assert torch.equal(sample(logits, t, k, p, g), logits.argmax(-1))
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_16_bit_scores_are_converted_exactly(dtype):
+    """Same tokens as from the same scores in 32 bits, for greedy and for random rows."""
+    logits = torch.randn(6, 5000).to(dtype)
+    seeds = [1, 2, 3, 4, 5, 6]
+    assert torch.equal(sample(logits, *columns(6, temperature=0.0)), logits.argmax(-1))
+    assert torch.equal(sample(logits, *columns(6, temperature=0.8, top_k=50, top_p=0.9, seeds=seeds)),
+                       sample(logits.float(), *columns(6, temperature=0.8, top_k=50, top_p=0.9, seeds=seeds)))
+
+
 def test_top_k_1_and_tiny_top_p_are_argmax():
     logits = torch.randn(4, 50)
     assert torch.equal(sample(logits, *columns(4, top_k=1)), logits.argmax(-1))

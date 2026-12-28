@@ -11,12 +11,15 @@ The columns live on the CPU (the InputBatch table); logits may be on a GPU. The 
 columns are answered on the CPU (asking the GPU would make the CPU wait for it), then the columns are copied
 to the logits' device, where all the math happens. The copies are non_blocking: an ordinary copy would make the CPU
 wait until the GPU has finished everything launched before (engine/llm_engine.py launches the next step early).
+The model's scores are 16-bit on a GPU. They are converted to 32-bit first, for every request, as vLLM does: the
+probabilities need the precision. The greedy choice does not change, because the conversion is exact.
 """
 import torch
 
 
 def sample(logits, temperature, top_k, top_p, generator):
     """-> next token ID of every request, [R], on the logits' device."""
+    logits = logits.float()                                                  # [R, V] 32-bit scores for everything below
     greedy_ids = logits.argmax(dim=-1)                                       # [R]
     is_greedy = temperature == 0                                             # [R]
     if bool(is_greedy.all()):
@@ -26,7 +29,7 @@ def sample(logits, temperature, top_k, top_p, generator):
     temperature = temperature.to(logits.device, non_blocking=True)
 
     # 1. temperature: divide each row's scores (greedy rows divide by 1; their result is replaced below)
-    logits = logits.float() / torch.where(is_greedy, 1.0, temperature)[:, None]
+    logits = logits / torch.where(is_greedy, 1.0, temperature)[:, None]
     # 2. top-k and top-p: set the scores of dropped tokens to -inf
     logits = apply_top_k_top_p(logits, top_k, top_p)
     # 3. scores -> probabilities, then draw one token per row

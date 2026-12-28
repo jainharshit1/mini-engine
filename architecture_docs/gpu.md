@@ -34,8 +34,14 @@ for 1 user, average of 2 runs, Dec 28):
 | 32 | 4,553 | 4,668 | 98% | 6.68 / 6.42 | 28.6 / 39.7 |
 | 64 | 5,958 | 5,982 | 100% | 10.07 / 9.75 | 36.9 / 51.6 |
 
-What is left: the server's own work (4-6%, see [server.md](server.md), now in a process of its own, **not measured yet**)
-and steps with a prefill in them, which are neither recorded nor prepared ahead: 12% of the steps but 30% of the time
+The same with the engine in a process of its own ([server.md](server.md), `MINI_ENGINE_ENGINE_PROCESS=on`), Dec 28:
+
+| Users | Tokens/s, one process | Two processes | vLLM | Share | Median ms per token, ours / vLLM | Median ms to first token, ours / vLLM |
+|---|---|---|---|---|---|---|
+| 32 | 4,589 | 4,709 | 4,753 | 99% | 6.48 / 6.29 | 26.9 / 39.0 |
+| 64 | 5,950 | 6,241 | 6,014 | 104% | 9.62 / 9.69 | 33.9 / 51.2 |
+
+What is left: steps with a prefill in them, which are neither recorded nor prepared ahead: 12% of the steps but 30% of the time
 with 32 users, 18% and 35% with 64.
 
 ## Settings
@@ -71,7 +77,7 @@ One step ($R$ requests, $N$ new tokens, $P$ blocks in use by them):
 | 2 | CPU -> GPU | token IDs, positions, cache slots, last-token indices | $[N], [N], [N], [R]$ |
 | 3 | CPU -> GPU | `plan_step()`: block tables | $[P]$ |
 | 4 | GPU | `forward_batch`, or the replay of a recorded decode step | logits $[R, 151936]$ |
-| 5 | GPU | `sample` | next IDs $[R]$ |
+| 5 | GPU | `sample`: scores to 32-bit (since Dec 28, after the measurements above), then pick | next IDs $[R]$ |
 | 6 | GPU -> CPU | next IDs (the CPU waits here for the GPU) | $[R]$ |
 | 7 | CPU | `append_tokens`, finish check | |
 
