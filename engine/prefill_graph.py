@@ -18,7 +18,8 @@ from engine.config import AUTO, OFF
 from engine.decode_graph import PADDING_POSITION, PADDING_TOKEN_ID
 from engine.qwen3 import compute_logits
 
-TOKEN_SIZES_TO_RECORD = (128, 256, 512, 1024)
+# close together, because every dummy token costs GPU time: about 0.013 ms each on an RTX A5000 (architecture_docs/gpu.md)
+TOKEN_SIZES_TO_RECORD = (128, 192, 256, 320, 384, 448, 512, 640, 768, 896, 1024)
 
 
 def token_sizes_to_record(num_rows, max_num_batched_tokens):

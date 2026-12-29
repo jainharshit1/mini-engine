@@ -195,7 +195,7 @@ shared by all sizes, because only one recording runs at a time.
 **Why.** In real traffic a new request joins while others decode. Such a step took 15.6 ms, a recorded decode step
 7.35 ms (64 users), because Python still launched its jobs one by one.
 
-**What.** The same trick, but here the number of new tokens $N$ changes every time. The sizes $T$ = 128, 256, 512 and 1024
+**What.** The same trick, but here the number of new tokens $N$ changes every time. A few sizes $T$ from 128 to 1024
 are recorded (`TOKEN_SIZES_TO_RECORD`), and $T - N$ dummy tokens fill a step up. The number of requests is fixed as well:
 $G$ = `max_num_seqs` + 1 rows.
 
@@ -228,6 +228,20 @@ $[G, 16, 128]$: queries are still skipped for tokens nobody needs. Output: logit
 Costs: a longer startup, some GPU memory, and work for dummies. In recording mode the prefill kernel also handles queries in
 larger groups, which wastes some of its work on decoding requests. If that shows, their rows could get the decode kernel.
 $T \ge G$ is needed, so sizes smaller than that are not recorded. The recordings share the space of the decode recordings.
+
+**Where the time goes** (engine alone, ShareGPT, sizes 128, 256, 512 and 1024, Dec 28). Launching fell from 14.3 to 1.6 ms, but
+the GPU needs $8.4 + 0.013 \, T$ ms per step with 64 users ($6.0 + 0.013 \, T$ with 32), whatever the number of real tokens:
+
+| Tokens in the step | ms, job by job (32 / 64 users) | ms, recorded | of that dummies |
+|---|---|---|---|
+| up to 128 | 15.1 / 15.5 | 9.0 / 11.6 | 0.7 / 0.4 |
+| up to 256 | 15.3 / 15.7 | 10.6 / 13.3 | 0.8 / 1.0 |
+| up to 512 | 15.2 / 15.6 | 14.1 / 16.9 | 1.8 / 1.7 |
+| up to 1024 | 16.8 / 19.5 | 20.5 / 23.6 | 4.1 / 4.0 |
+
+So large steps got slower. Share of all time that is lost with 32 / 64 users: dummies 3.2 / 3.2%, the GPU waiting between steps
+2.7 / 3.0%, the kernel's larger groups 2.5 / 3.5% (estimated from the decode step). Against the first, 11 sizes are recorded since
+then; not measured yet. Recording 2048 would not help: 35 ms, against 29 job by job.
 
 ## Merged GPU jobs (`engine/merged_layer.py`)
 

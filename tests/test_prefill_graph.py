@@ -75,10 +75,10 @@ def next_step(num_decoding, prompts, **settings):
 
 
 def test_token_sizes_to_record():
-    assert token_sizes_to_record(65, 2048) == [128, 256, 512, 1024]
-    assert token_sizes_to_record(65, 300) == [128, 256, 512]             # 512 holds every step already
+    assert token_sizes_to_record(65, 2048) == list(prefill_graph.TOKEN_SIZES_TO_RECORD)
+    assert token_sizes_to_record(65, 300) == [128, 192, 256, 320]        # 320 holds every step already
     assert token_sizes_to_record(9, 64) == [128]
-    assert token_sizes_to_record(129, 2048) == [256, 512, 1024]          # at least 1 token per row
+    assert token_sizes_to_record(129, 2048)[0] == 192                    # at least 1 token per row
     assert token_sizes_to_record(1025, 4096) == []
 
 
@@ -184,9 +184,10 @@ def test_choice():
         choose("on", object(), 2000)
 
 
-LARGE_STEPS = dict(max_num_seqs=10, max_num_batched_tokens=600, max_len_cache=256, block_size=16, max_waiting=20)
+LARGE_STEPS = dict(max_num_seqs=16, max_num_batched_tokens=1024, max_len_cache=256, block_size=16, max_waiting=30)
 # prompt lengths that arrive together. The tiny model has 256 positions, so several prompts fill the large sizes
-PROMPT_LENGTHS_OF_GROUP = [[1], [40, 86], [128], [129], [200, 50, 60], [200, 200, 111], [220, 220, 160], [17, 3], [90]]
+PROMPT_LENGTHS_OF_GROUP = [[1], [40, 86], [128], [129], [230], [200, 50, 40], [200, 160], [210, 210], [200, 200, 90],
+                           [200, 200, 200], [230, 230, 230], [220, 220, 220, 190], [240, 240, 240, 240], [17, 3], [90]]
 
 
 def run_large_steps(engine, cfg):
@@ -199,7 +200,7 @@ def run_large_steps(engine, cfg):
     for lengths in PROMPT_LENGTHS_OF_GROUP:
         for length in lengths:
             prompt = [(7 * request_id + j) % cfg["vocab_size"] for j in range(length)]
-            engine.add_request(request_id, prompt, SamplingParams(temperature=0, max_tokens=6 + request_id, ignore_eos=True))
+            engine.add_request(request_id, prompt, SamplingParams(temperature=0, max_tokens=6 + request_id % 8, ignore_eos=True))
             request_id += 1
         for _ in range(4):
             step()
@@ -209,11 +210,11 @@ def run_large_steps(engine, cfg):
 
 
 def test_large_steps_reach_every_size():
-    """The GPU test below is only worth something if its steps use all four recordings."""
+    """The GPU test below is only worth something if its steps use every recording."""
     engine = LLMEngine(W, CFG, **LARGE_STEPS)
     num_tokens_of_step = run_large_steps(engine, CFG)
-    sizes = {next(s for s in (128, 256, 512, 1024) if s >= n) for n in num_tokens_of_step if n > LARGE_STEPS["max_num_seqs"]}
-    assert sizes == {128, 256, 512, 1024}
+    sizes = {next(s for s in prefill_graph.TOKEN_SIZES_TO_RECORD if s >= n) for n in num_tokens_of_step if n > LARGE_STEPS["max_num_seqs"]}
+    assert sizes == set(prefill_graph.TOKEN_SIZES_TO_RECORD)
 
 
 @needs_flashinfer_gpu
@@ -224,7 +225,7 @@ def test_real_recording_matches_the_normal_step(gpu_model, merge_gpu_jobs):  # n
     weights, cfg = gpu_model
     engine = LLMEngine(weights, cfg, **LARGE_STEPS,
                        attention_backend="flashinfer", decode_graph="on", prefill_graph="on", merge_gpu_jobs=merge_gpu_jobs)
-    assert engine.prefill_graphs.sizes == [128, 256, 512, 1024]
+    assert engine.prefill_graphs.sizes == list(prefill_graph.TOKEN_SIZES_TO_RECORD)
     normal = FlashInferAttentionBackend(cfg, engine.cache)
     original_run, sizes_seen, worst = engine.prefill_graphs.run, set(), 0.0
 
@@ -238,7 +239,7 @@ def test_real_recording_matches_the_normal_step(gpu_model, merge_gpu_jobs):  # n
         return actual
     engine.prefill_graphs.run = run_both
     run_large_steps(engine, cfg)
-    assert sizes_seen == {128, 256, 512, 1024}
+    assert sizes_seen == set(prefill_graph.TOKEN_SIZES_TO_RECORD)
     assert worst < 0.15, worst                           # the limit and its reason: test_decode_graph.py
 
 
